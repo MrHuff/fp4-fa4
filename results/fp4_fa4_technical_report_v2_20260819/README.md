@@ -105,14 +105,24 @@ downstream table that connects kernel speed, layer error, and final task
 behavior. Historical NV/NV work, the accuracy-matched FP8 control, unsafe
 format controls, and rejected directions are kept in the appendices.
 
-Regenerate tables and figures, then build the PDF:
+The manuscript sources and final assets were synchronized from the Overleaf
+export on September 14, 2026. The report now builds from the local `generated/`
+table snippets and `figures/` assets, without regenerating data first:
+
+```bash
+latexmk -pdf -interaction=nonstopmode -halt-on-error -no-shell-escape main.tex
+```
+
+The Overleaf project specifies pdfLaTeX, BibTeX, and TeX Live 2023. To explicitly
+regenerate tables and figures from the repository's evidence, then rebuild:
 
 ```bash
 make data
 make
 ```
 
-`make data` is offline and regenerates the plots from committed receipts.  The
+`make data` is offline, regenerates the plots from committed receipts, and
+refreshes the local copies of generated tables and figures. The
 development tree also contains a read-only metric-history capture utility.  It
 takes service-side run locations through an uncommitted source map and refuses
 to copy those identifiers or credentials into its output.  Public regeneration

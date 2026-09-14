@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Build and verify minimal arXiv and Overleaf source archives.
 
-The manuscript consumes generated tables and figures from sibling result trees.
-This script vendors only the files reached by the verified LaTeX dependency
-graph, rewrites those paths inside temporary staging trees, and rejects any
+The manuscript carries local copies of its generated tables and figures.
+This script packages only the files reached by the verified LaTeX dependency
+graph, stages them inside temporary trees, and rejects any
 archive that does not build in isolation.
 """
 
@@ -247,8 +247,8 @@ def _materialize_common(destination: Path) -> None:
     )
     for relative in local_files:
         _copy_regular(PAPER_DIR / relative, destination / relative)
-    for source, relative in VENDORED_FILES:
-        _copy_regular(RESULTS_DIR / source, destination / relative)
+    for _, relative in VENDORED_FILES:
+        _copy_regular(PAPER_DIR / relative, destination / relative)
 
     for source in destination.rglob("*"):
         if source.suffix not in {".tex", ".sty"} or not source.is_file():
