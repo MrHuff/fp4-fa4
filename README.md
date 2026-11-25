@@ -51,12 +51,34 @@ hardware.
 | 8B/D128 NVFP4-QK + FP8-P/V | `tk_fa4/lowp_fa4_bwd/`, D128 `v509`, and `torchtitan/experiments/fa4/` | Primary training candidate |
 | 8B/D128 NVFP4-QK + MXFP4-P/V | Same integration and backward; safe MX forward builder | Divergence diagnostic |
 | 1.2B/D64 causal path | D64 `v416` and the D64 build profile | Source-wired candidate; hardware gates remain |
+| Dense D128 Direct-P | `tk_fa4/fp4_fa4_fwd/Makefile.hao_direct_fp4pv` | Online row maximum, NVFP4 QK and MXFP4 P/V |
 | Non-causal Direct-P | `reproduction/snapshots/forward_cfc06dad/` | Historical paper source |
 | Direct CuTe FP4-QK backward | Pinned `flash-attention` overlay | Preserved but disabled |
 
 The exact files behind each row are indexed in `PROJECT_MAP.md` and
 `release/KERNEL_MAP.md`. Historical and rejected routes remain in place so
 the negative results can be audited; they are not alternative entry points.
+
+### Rerunning dense Direct-P
+
+Rebuild the extension for each comparison shape. The dense D128 `fast`,
+`balanced`, and `accurate` policies check every key tile and rescale both
+the accumulated PV and the row sum when the maximum increases. Existing
+packed-input and output layouts apply. With the CUDA/PyTorch build environment
+active, this B300 example builds and tests a two-tile input.
+
+```bash
+git submodule update --init ThunderKittens
+make -B -C tk_fa4/fp4_fa4_fwd -f Makefile.hao_direct_fp4pv \
+  GPU=B300 HAO_BATCH=1 HAO_SEQ_LEN=256 HAO_HEADS=1 HAO_HEAD_DIM=128 \
+  HAO_FP4PV_MX_POLICY=fast MODULE=directp_fast OUT=/tmp/directp_fast.so
+DIRECTP_EXTENSION=/tmp/directp_fast.so \
+  python3 -m unittest discover -s tests -p test_direct_p_dense_forward.py -v
+```
+
+For captured calls, use the harness's batch, truncated sequence length, head
+count, and policy flags. `read_hao_direct_topology()["mx_shiftless_softmax"]`
+returns `False` for the rebuilt dense policies.
 
 ## Quick verification
 

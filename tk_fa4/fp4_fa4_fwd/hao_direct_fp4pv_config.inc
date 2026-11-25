@@ -1957,6 +1957,11 @@ struct config_fp4pv_hao_direct
         TK_HAO_DIRECT_CAUSAL_INTERLEAVED_KV;
     static constexpr bool HAO_DIRECT_NONCAUSAL =
         !HAO_DIRECT_CAUSAL;
+    static constexpr bool HAO_DIRECT_DENSE_ONLINE_MX =
+        HAO_DIRECT_NONCAUSAL && Dqk == 128 && Nb == 128 &&
+        HAO_DIRECT_NVFP4_QK && HAO_DIRECT_MXFP4_PV &&
+        HAO_DIRECT_MX_PWL_EXP2_MODE == 23 && !HAO_DIRECT_MX_SHIFTLESS_SOFTMAX &&
+        !HAO_DIRECT_MX_SAMPLED_STABILIZER;
     // This is the exact historical publication guard.  It intentionally
     // excludes approximate-quarter and correction-workgroup variants: the
     // packed Q0..Q3 E8M0 word is a replay contract, not generic telemetry.
@@ -2966,11 +2971,15 @@ static_assert(
     !(TK_HAO_DIRECT_FP4PV_MX_GLOBAL_ANCHOR32 ||
       TK_HAO_DIRECT_FP4PV_MX_GLOBAL_ANCHOR128) ||
     (TK_HAO_DIRECT_PV_SCALE_MODE == 1 &&
-     TK_HAO_DIRECT_FP4PV_MX_SHIFTLESS_SOFTMAX &&
-     TK_HAO_DIRECT_FP4PV_MX_DELAYED_HALF_Q2 &&
-     TK_HAO_DIRECT_FP4PV_MX_EARLY_P));
+     (TK_HAO_DIRECT_FP4PV_MX_SHIFTLESS_SOFTMAX
+          ? (TK_HAO_DIRECT_FP4PV_MX_DELAYED_HALF_Q2 &&
+             TK_HAO_DIRECT_FP4PV_MX_EARLY_P)
+          // Dense online policies still accept the sampled K/V prefix. It
+          // puts likely maxima in tile zero. Every tile checks all its keys.
+          : hao_direct_config::HAO_DIRECT_DENSE_ONLINE_MX)));
 static_assert(
     !TK_HAO_DIRECT_FP4PV_MX_GLOBAL_ANCHOR128 ||
+    !TK_HAO_DIRECT_FP4PV_MX_SHIFTLESS_SOFTMAX ||
     TK_HAO_DIRECT_FP4PV_MX_DELAYED_EARLY_Q3);
 static_assert(
     !(TK_HAO_DIRECT_FP4PV_MX_GLOBAL_ANCHOR32 ||

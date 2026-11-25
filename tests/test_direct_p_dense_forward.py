@@ -1,0 +1,119 @@
+"""Run against a compiled dense D128 NVFP4-QK / MXFP4-PV extension.
+
+DIRECTP_EXTENSION=/path/to/extension.so DIRECTP_MODULE=module_name \
+    python -m unittest discover -s tests -p test_direct_p_dense_forward.py -v
+"""
+
+import math
+import os
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from tk_fa4.fp4_fa4_fwd.hao_direct_fp4pv_benchmark import (
+    global_anchor_kv,
+    load,
+    prepare_native_inputs,
+    quantize_mxfp4_v_effective_max,
+)
+
+
+def pack_qk(rows, batch, heads, dim):
+    # Each row repeats one exactly representable value across all channels.
+    levels = rows.new_tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+    magnitude = torch.searchsorted(levels, rows.abs())
+    code = magnitude.to(torch.uint8) | ((rows < 0).to(torch.uint8) << 3)
+    packed = (code | (code << 4)).view(1, -1, 1, 1)
+    payload = packed.expand(batch, -1, heads, dim // 2).contiguous()
+    return payload.view(torch.float4_e2m1fn_x2)
+
+
+@unittest.skipUnless(
+    os.getenv("DIRECTP_EXTENSION"), "set DIRECTP_EXTENSION to run the GPU kernel"
+)
+class TestDenseDirectP(unittest.TestCase):
+    def test_output_and_lse(self):
+        path = Path(os.environ["DIRECTP_EXTENSION"])
+        ext = load(path, os.getenv("DIRECTP_MODULE", path.name.split(".")[0]))
+        top = ext.read_hao_direct_topology()
+        self.assertFalse(top["causal"])
+        self.assertEqual((top["dqk"], top["dvo"], top["key_tile"]), (128, 128, 128))
+        self.assertEqual(top["heads"], top["kv_heads"])
+        self.assertGreaterEqual(top["seqlen"], 256)
+        self.assertEqual(top["debug_lse_stat"], 0)
+        with patch.dict(os.environ, {"TK_FA4_FP4PV_FWD_CONFIG": top["route"]}):
+            for case in ("positive", "negative", "late_maximum", "ordinary"):
+                with self.subTest(case=case):
+                    self.check_case(ext, top, case)
+
+    def check_case(self, ext, top, case):
+        batch, seq, heads, dim = (top[key] for key in ("batch", "seqlen", "heads", "dqk"))
+        q = torch.full((seq,), 4, device="cuda", dtype=torch.bfloat16)
+        k = torch.full_like(q, 4)
+        v = torch.full_like(q, 16)
+        if case == "negative":
+            k.fill_(-4)
+        elif case == "late_maximum":
+            # The penultimate logical key is outside both global anchor samples.
+            # Opposite query signs put essentially all mass on different V values.
+            q[seq // 2 :] = -4
+            k.fill_(-4)
+            k[-2] = 4
+            v.fill_(1)
+            v[-2] = -1
+        elif case == "ordinary":
+            q.fill_(0.5)
+            k.fill_(0)
+            k[seq // 2 :] = 0.5
+            v.fill_(1)
+            v[seq // 2 :] = -1
+
+        # Two query values cover all rows and heads. Repeated channels make
+        # q*k*sqrt(dim) the exact scaled dot product without an S-by-S allocation.
+        # Exercise scores beyond 9,000 binades through the per-head Q scale.
+        q_decode = 64.0 if case == "late_maximum" else 1.0
+        scores = (
+            q[[0, seq // 2]].float()[:, None] * q_decode
+            * k.float()[None, :] * math.sqrt(dim)
+        )
+        expected_o = scores.softmax(dim=-1) @ v.float()
+        expected_lse = scores.logsumexp(dim=-1)
+
+        if top["mx_global_anchor128"] or top["mx_global_anchor32"]:
+            samples = 128 if top["mx_global_anchor128"] else 32
+            k = global_anchor_kv(k.view(1, seq, 1, 1), samples).flatten()
+            v = global_anchor_kv(v.view(1, seq, 1, 1), samples).flatten()
+        # Unit E4M3 scales in the public native Q/K layout.
+        scales = torch.full(
+            (32, 4, seq // 128, 4, dim // 64, heads, batch),
+            0x38, device="cuda", dtype=torch.uint8,
+        )
+        v_bshd = v.view(1, seq, 1, 1).expand(batch, seq, heads, dim)
+        v_packed, v_scales = quantize_mxfp4_v_effective_max(v_bshd, 6.0)
+        p = prepare_native_inputs(
+            pack_qk(q, batch, heads, dim), pack_qk(k, batch, heads, dim), v_packed,
+            scales, scales, v_scales, "nvfp4", "mxfp4", batch, seq, heads, dim, dim,
+            compact_folded_qk_scales=top["nv_qk_compact_folded_scales"],
+            q_global_decode=q_decode,
+        )
+        out = torch.full(v_bshd.shape, torch.nan, device="cuda", dtype=torch.bfloat16)
+        lse = torch.full((batch, heads, 1, seq), torch.nan, device="cuda", dtype=torch.float32)
+        ext.forward_hao_direct_fp4pv(
+            p.q_fp4_bhsd, p.q_scale_prepared, p.q_global_scale,
+            p.k_fp4_bhsd, p.k_scale_prepared, p.k_global_scale,
+            p.v_fp4_bhds, p.v_scale_prepared, out, lse, 0, True, True,
+        )
+        for i, rows in enumerate((slice(0, seq // 2), slice(seq // 2, seq))):
+            actual_o = out[:, rows].float()
+            actual_lse = lse[..., rows]
+            # Ordinary rows mix two nonzero probabilities in an MXFP4 block.
+            # Their represented weights depend on the policy's K/V order.
+            torch.testing.assert_close(
+                actual_o, expected_o[i].expand_as(actual_o),
+                rtol=0.05 if case == "ordinary" else 0.0, atol=0.01,
+            )
+            torch.testing.assert_close(
+                actual_lse, expected_lse[i].expand_as(actual_lse), rtol=0, atol=0.02,
+            )

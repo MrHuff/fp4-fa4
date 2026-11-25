@@ -622,12 +622,45 @@ ifneq ($(strip $(HAO_FP4PV_NV_DENOM_EXACT_MAX_TILES_OVERRIDE)),)
 override HAO_FP4PV_NV_DENOM_EXACT_MAX_TILES := $(HAO_FP4PV_NV_DENOM_EXACT_MAX_TILES_OVERRIDE)
 endif
 
-# NVFP4 QK + MXFP4 P/V policy ladder. `ceiling` intentionally uses a
-# distribution-dependent sampled denominator and is diagnostic only. `fast`
-# uses an exact local represented denominator. `balanced` adds a fixed
-# global-anchor32 KV layout without the correction warpgroup. `accurate` uses
-# the same layout plus correction-warpgroup normalization.
-ifeq ($(HAO_FP4PV_MX_POLICY),ceiling)
+# Dense D128 video attention can exceed the range of an absolute E8M0 P
+# scale even with sampled K/V first. Use the online row-max reader and its
+# matching PV and denominator rescale. Other kernel topologies have separate
+# synchronization and scale-publication contracts.
+dense_online_policy :=
+ifeq ($(HAO_CAUSAL)/$(HAO_HEAD_DIM),0/128)
+ifeq ($(filter 1,$(HAO_FP4PV_TWO_RESIDENT_D128) $(HAO_FP4PV_N96_DUAL_QUERY) \
+                 $(HAO_FP4PV_DOUBLE_SCORE_SINGLE_QUERY) $(HAO_FP4PV_SM103_GROUP2) \
+                 $(HAO_FP4PV_SM103_N256) $(HAO_FP4PV_SPARSE_PV)),)
+dense_online_policy := $(filter fast balanced accurate,$(HAO_FP4PV_MX_POLICY))
+endif
+endif
+
+ifneq ($(dense_online_policy),)
+override HAO_QK_SCALE_MODE := 0
+override HAO_PV_SCALE_MODE := 1
+override HAO_FP4PV_MX_PWL_EXP2 := 23
+override HAO_FP4PV_MX_STAGE0_AFFINE_MASK := 14
+override HAO_FP4PV_MX_STAGE1_AFFINE_MASK := 14
+override HAO_FP4PV_MX_QUANTIZED_DENOM := 1
+override HAO_FP4PV_MX_DENOM_DECODE_MODE := 1
+override HAO_FP4PV_MX_SHIFTLESS_SOFTMAX := 0
+override HAO_FP4PV_MX_GLOBAL_ANCHOR_MARGIN_LOG2 := 0
+ifeq ($(dense_online_policy),fast)
+override HAO_FP4PV_MX_AFFINE_A := 1.5f
+override HAO_FP4PV_MX_AFFINE_B := 1.2f
+override HAO_FP4PV_MX_STORED_SCALE_SHIFT_LOG2 := 16
+override HAO_FP4PV_MX_GLOBAL_ANCHOR32 := 0
+else
+override HAO_FP4PV_MX_AFFINE_A := 1.65f
+override HAO_FP4PV_MX_AFFINE_B := 0.8f
+override HAO_FP4PV_MX_STORED_SCALE_SHIFT_LOG2 := 8
+override HAO_FP4PV_MX_GLOBAL_ANCHOR32 := 1
+endif
+ifneq ($(dense_online_policy),accurate)
+override HAO_FP4PV_MX_MODE23_NATIVE_DENSITY := 0
+override HAO_FP4PV_NV_QK_FOLDED_K64_SCALES := 1
+endif
+else ifeq ($(HAO_FP4PV_MX_POLICY),ceiling)
 override HAO_QK_SCALE_MODE := 0
 override HAO_PV_SCALE_MODE := 1
 override HAO_FP4PV_MX_PWL_EXP2 := 23
@@ -1000,8 +1033,10 @@ ifneq ($(strip $(HAO_FP4PV_MX_GLOBAL_ANCHOR_BIAS_X8_OVERRIDE)),)
 override HAO_FP4PV_MX_GLOBAL_ANCHOR_BIAS_X8 := $(HAO_FP4PV_MX_GLOBAL_ANCHOR_BIAS_X8_OVERRIDE)
 endif
 
+ifeq ($(dense_online_policy),)
 ifneq ($(strip $(HAO_FP4PV_MX_GLOBAL_ANCHOR_MARGIN_LOG2_OVERRIDE)),)
 override HAO_FP4PV_MX_GLOBAL_ANCHOR_MARGIN_LOG2 := $(HAO_FP4PV_MX_GLOBAL_ANCHOR_MARGIN_LOG2_OVERRIDE)
+endif
 endif
 
 ifneq ($(strip $(HAO_FP4PV_MX_ANCHOR_AFFINE_HOIST_OVERRIDE)),)

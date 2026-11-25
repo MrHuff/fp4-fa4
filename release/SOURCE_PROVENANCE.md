@@ -48,10 +48,11 @@ build provenance but are not method names.
 The causal export retains 617 of the 621 paths in the pinned `tk_fa4` tree.
 The four omitted paths are generated SM100a cubins listed in
 `PUBLIC_SANITIZATION.md`; their source, PTX dumps, and available annotated SASS
-dump remain present. All 256 C, C++, CUDA, header, and CUDA-header files are
-byte-identical to that source epoch. The changed materialized tree identity
-reflects the documented portability edits and removal of those build products;
-it is not evidence of a kernel rewrite.
+dump remain present. At the original public export, all 256 C, C++, CUDA,
+header, and CUDA-header files were byte-identical to that source epoch. The
+public tree at `b15a85e` had identity `05fc58c6499509450489467f8ceffe84faae65a8`.
+The subsequent dense D128 Direct-P fix changes the forward policies to online
+normalization. Its kernel tree is recorded in `manifest.json`.
 
 The direct D128 CuTe FP4-QK experiment is present only for provenance. Its
 two-CTA schedule can hang and is not selected by the public adapter. The

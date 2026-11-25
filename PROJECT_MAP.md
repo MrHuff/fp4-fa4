@@ -16,6 +16,9 @@ Do not rebuild a non-causal paper result from the root causal tree, and do not
 substitute the older backward prototypes from the forward snapshot for the
 current causal backward.
 
+For new dense D128 Direct-P comparisons, build the root forward kernel with
+the [rerun instructions](README.md#rerunning-dense-direct-p).
+
 ## Current causal stack
 
 | Layer | Current path | Diagnostic or control |

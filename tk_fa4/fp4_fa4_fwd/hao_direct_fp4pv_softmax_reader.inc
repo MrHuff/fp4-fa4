@@ -3884,7 +3884,20 @@
                 base_types::constants<float>::neg_infty();
             float quarter_max3 =
                 base_types::constants<float>::neg_infty();
-            if constexpr (C::HAO_DIRECT_MX_PAIR_LOAD_SCAN) {
+            if constexpr (C::HAO_DIRECT_DENSE_ONLINE_MX &&
+                          C::HAO_DIRECT_MX_PAIR_LOAD_SCAN && Sm103LdRedMask == 0xfu) {
+                quarter_max0 = upstream_load_score_quarter_x32_red<0, C>(
+                    scratch, score_row_base, n, query_tile);
+                quarter_max1 = upstream_load_score_quarter_x32_red<1, C>(
+                    paired_scan, score_row_base, n, query_tile);
+                quarter_max3 = upstream_load_score_quarter_x32_red<3, C>(
+                    paired_scan, score_row_base, n, query_tile);
+                quarter_max2 = upstream_load_score_quarter_x32_red<2, C>(
+                    scratch, score_row_base, n, query_tile);
+                tensor_load_wait();
+                tile_max = fmaxf(fmaxf(quarter_max0, quarter_max1),
+                                 fmaxf(quarter_max2, quarter_max3));
+            } else if constexpr (C::HAO_DIRECT_MX_PAIR_LOAD_SCAN) {
                 upstream_load_score_quarter_x32<0, C, false>(
                     scratch, score_row_base, n, query_tile);
                 upstream_load_score_quarter_x32<1, C, false>(
@@ -3978,13 +3991,16 @@
                 arrive(softmax_corr_full[Stage]);
             }
 
+            constexpr uint32_t OnlineAffineMask =
+                C::HAO_DIRECT_DENSE_ONLINE_MX ? StageAffineMask : 0;
             float tile_sum =
-                hao_direct_transform_pack_fp4_quarter<2, C>(
-                p_owned,
-                p_scale_owned,
-                reader_warp,
-                scratch,
-                row_max,
+                hao_direct_transform_pack_fp4_quarter<
+                    2, C, (OnlineAffineMask & 0x4u) != 0>(
+                    p_owned,
+                    p_scale_owned,
+                    reader_warp,
+                    scratch,
+                    row_max,
                     scale_log2,
                     quarter_max2);
             uint32_t early_denom_words[4];
@@ -4000,7 +4016,7 @@
                 if constexpr (C::HAO_DIRECT_MX_DENOM_EARLY_SMEM) {
                     tile_sum +=
                         hao_direct_transform_pack_fp4_quarter<
-                            0, C, false, true>(
+                            0, C, (OnlineAffineMask & 0x1u) != 0, true>(
                                 p_owned,
                                 p_scale_owned,
                                 reader_warp,
@@ -4015,7 +4031,8 @@
                         early_denom_words);
                 } else {
                     tile_sum +=
-                        hao_direct_transform_pack_fp4_quarter<0, C>(
+                        hao_direct_transform_pack_fp4_quarter<
+                            0, C, (OnlineAffineMask & 0x1u) != 0>(
                             p_owned,
                             p_scale_owned,
                             reader_warp,
@@ -4028,7 +4045,7 @@
                 if constexpr (C::HAO_DIRECT_MX_DENOM_EARLY_SMEM) {
                     tile_sum +=
                         hao_direct_transform_pack_fp4_quarter<
-                            0, C, false, true>(
+                            0, C, (OnlineAffineMask & 0x1u) != 0, true>(
                                 p_owned,
                                 p_scale_owned,
                                 reader_warp,
@@ -4043,7 +4060,8 @@
                         early_denom_words);
                 } else {
                     tile_sum +=
-                        hao_direct_transform_pack_fp4_quarter<0, C>(
+                        hao_direct_transform_pack_fp4_quarter<
+                            0, C, (OnlineAffineMask & 0x1u) != 0>(
                             p_owned,
                             p_scale_owned,
                             reader_warp,
@@ -4059,7 +4077,7 @@
                 if constexpr (C::HAO_DIRECT_MX_DENOM_EARLY_SMEM) {
                     tile_sum +=
                         hao_direct_transform_pack_fp4_quarter<
-                            1, C, false, true>(
+                            1, C, (OnlineAffineMask & 0x2u) != 0, true>(
                                 p_owned,
                                 p_scale_owned,
                                 reader_warp,
@@ -4074,7 +4092,8 @@
                         early_denom_words);
                 } else {
                     tile_sum +=
-                        hao_direct_transform_pack_fp4_quarter<1, C>(
+                        hao_direct_transform_pack_fp4_quarter<
+                            1, C, (OnlineAffineMask & 0x2u) != 0>(
                             p_owned,
                             p_scale_owned,
                             reader_warp,
@@ -4102,7 +4121,8 @@
 
             upstream_load_score_quarter_x32<3, C>(
                 scratch, score_row_base, n, query_tile);
-            tile_sum += hao_direct_transform_pack_fp4_quarter<3, C>(
+            tile_sum += hao_direct_transform_pack_fp4_quarter<
+                3, C, (OnlineAffineMask & 0x8u) != 0>(
                 p_owned,
                 p_scale_owned,
                 reader_warp,
@@ -4121,7 +4141,8 @@
                 upstream_load_score_quarter_x32<1, C>(
                     scratch, score_row_base, n, query_tile);
                 tile_sum +=
-                    hao_direct_transform_pack_fp4_quarter<1, C>(
+                    hao_direct_transform_pack_fp4_quarter<
+                        1, C, (OnlineAffineMask & 0x2u) != 0>(
                         p_owned,
                         p_scale_owned,
                         reader_warp,

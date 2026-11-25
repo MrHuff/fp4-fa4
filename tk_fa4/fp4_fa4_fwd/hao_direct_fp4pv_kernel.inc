@@ -417,7 +417,9 @@ __device__ __forceinline__ float qk_scale_log2(
     constexpr float LOG2E_OVER_SQRT_D =
         C::Dqk == 64
             ? 0.18033688011112042f
-            : 0.1275170599133291f;
+            : (C::HAO_DIRECT_DENSE_ONLINE_MX
+                   ? 0.12751743082459868f  // log2(e) / sqrt(128)
+                   : 0.1275170599133291f); // released scale for other routes
     float q_scale = 0.0f;
     float k_scale = 0.0f;
     if (warp::laneid() == 0) {
@@ -6676,6 +6678,17 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
             : "n"(WORKING_E8M0_FLOOR));
     }
     const int scale_exponent = working_e8m0 - 127;
+    if constexpr (C::HAO_DIRECT_DENSE_ONLINE_MX &&
+                  C::HAO_DIRECT_MX_FIXED_ANCHOR_LOG2 == 0 && !PreparedAnchorAffine) {
+        // Center before evaluating the code map. Folding a large common
+        // score offset into the affine bias can erase even the winning P.
+        const float2 neg_max = {-row_max, -row_max};
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            (&scores.v0)[i] = __fadd2_rn((&scores.v0)[i], neg_max);
+        }
+        row_max = 0.0f;
+    }
     const float2 score_scale = {scale_log2, scale_log2};
     const float quant_bias_base =
         C::HAO_DIRECT_MX_FIXED_ANCHOR_LOG2 != 0
