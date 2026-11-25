@@ -58,8 +58,8 @@
     constexpr bool Sm103LdRedEligible =
         C::HAO_DIRECT_SM103_LDRED &&
         C::HAO_DIRECT_NONCAUSAL &&
-        !C::HAO_DIRECT_GLOBAL_ANCHOR &&
-        !C::HAO_DIRECT_MX_GLOBAL_ANCHOR128 &&
+        // In the dense online reader an anchor only reorders K/V.
+        (C::HAO_DIRECT_DENSE_ONLINE_MX || !C::HAO_DIRECT_GLOBAL_ANCHOR) &&
         !DualQ3CorrectionOffload &&
         !InterleaveQ1Max;
     // Self-owned Q1 consumes the ordinary Q1 load, but the other three
@@ -3867,10 +3867,8 @@
                 continue;
             }
 
-            // Role-local allocation supports HAO's R192 score-reader budget,
-            // but retaining the full row serializes this nvcc quantizer. Use
-            // one fragment and reacquire quarters instead. Quarter 2 is
-            // consumed first because P starts 64 columns into the score bank.
+            // Packed P overlaps score quarter 2, so consume it first. The
+            // anchor-free fused scan also keeps quarter 0 live for the next pack.
             score_quarter_regs scratch;
             score_quarter_regs retained_q0;
             score_quarter_regs paired_scan;
@@ -3884,14 +3882,23 @@
                 base_types::constants<float>::neg_infty();
             float quarter_max3 =
                 base_types::constants<float>::neg_infty();
-            if constexpr (C::HAO_DIRECT_DENSE_ONLINE_MX &&
-                          C::HAO_DIRECT_MX_PAIR_LOAD_SCAN && Sm103LdRedMask == 0xfu) {
-                quarter_max0 = upstream_load_score_quarter_x32_red<0, C>(
-                    scratch, score_row_base, n, query_tile);
+            constexpr bool FusedDenseScan = C::HAO_DIRECT_DENSE_ONLINE_MX &&
+                C::HAO_DIRECT_MX_PAIR_LOAD_SCAN && Sm103LdRedMask == 0xfu;
+            constexpr bool RetainQ0 = C::HAO_DIRECT_MX_RETAIN_Q0 ||
+                (FusedDenseScan && !C::HAO_DIRECT_GLOBAL_ANCHOR);
+            if constexpr (FusedDenseScan) {
+                if constexpr (!RetainQ0) {
+                    quarter_max0 = upstream_load_score_quarter_x32_red<0, C>(
+                        scratch, score_row_base, n, query_tile);
+                }
                 quarter_max1 = upstream_load_score_quarter_x32_red<1, C>(
                     paired_scan, score_row_base, n, query_tile);
                 quarter_max3 = upstream_load_score_quarter_x32_red<3, C>(
                     paired_scan, score_row_base, n, query_tile);
+                if constexpr (RetainQ0) {
+                    quarter_max0 = upstream_load_score_quarter_x32_red<0, C>(
+                        retained_q0, score_row_base, n, query_tile);
+                }
                 quarter_max2 = upstream_load_score_quarter_x32_red<2, C>(
                     scratch, score_row_base, n, query_tile);
                 tensor_load_wait();
@@ -4004,7 +4011,7 @@
                     scale_log2,
                     quarter_max2);
             uint32_t early_denom_words[4];
-            if constexpr (!C::HAO_DIRECT_MX_RETAIN_Q0) {
+            if constexpr (!RetainQ0) {
                 upstream_load_score_quarter_x32<0, C>(
                     scratch, score_row_base, n, query_tile);
             }
@@ -4012,7 +4019,7 @@
             if (hao_direct_publication_leader<C>()) {
                 hao_direct_arrive_rank0<C>(sfqk_load[OppositeScaleStage]);
             }
-            if constexpr (C::HAO_DIRECT_MX_RETAIN_Q0) {
+            if constexpr (RetainQ0) {
                 if constexpr (C::HAO_DIRECT_MX_DENOM_EARLY_SMEM) {
                     tile_sum +=
                         hao_direct_transform_pack_fp4_quarter<

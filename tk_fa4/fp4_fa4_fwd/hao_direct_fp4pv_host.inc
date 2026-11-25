@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ATen/cuda/CUDAContextLight.h>
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -1074,9 +1076,14 @@ void dispatch_hao_direct_fp4pv_impl(
                     : cluster_cap;
             return clusters * C::CLUSTER_SIZE;
         }
-        return C::LOGICAL_JOBS < C::PHYSICAL_GRID_CAP
-            ? C::LOGICAL_JOBS
-            : C::PHYSICAL_GRID_CAP;
+        constexpr int grid = std::min(C::LOGICAL_JOBS, C::PHYSICAL_GRID_CAP);
+        if constexpr (C::HAO_DIRECT_DENSE_ONLINE_MX &&
+                      !C::HAO_DIRECT_SM103_GROUP2 && !C::HAO_DIRECT_TWO_RESIDENT_D128 &&
+                      TK_HAO_DIRECT_PHYSICAL_GRID_CAP == 0 && grid > 1) {
+            // An excess persistent CTA waits a full wave before starting its jobs.
+            return std::min(grid, at::cuda::getDeviceProperties(device)->multiProcessorCount);
+        }
+        return grid;
     }();
     constexpr int DYNAMIC_SMEM = Layout::bytes();
     const auto initialize_host_invariants = [&] {
