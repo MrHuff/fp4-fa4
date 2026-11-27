@@ -9851,6 +9851,10 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
     constexpr bool guarded_producer_registers =
         C::HAO_DIRECT_DENSE_COMBINED_P && C::SOFTMAX_STAGE0_REGS == 160 &&
         C::SOFTMAX_REGS == 160 && C::CORRECTION_ACTIVE_REGS == 128;
+    constexpr bool software_guarded_producer_registers =
+        C::HAO_DIRECT_DENSE_COMBINED_P && C::HAO_DIRECT_DENSE_SOFTWARE_MAX &&
+        C::SOFTMAX_STAGE0_REGS == 192 && C::SOFTMAX_REGS == 192 &&
+        C::CORRECTION_ACTIVE_REGS == 80;
     constexpr bool shiftless_producer_registers =
         TK_HAO_DIRECT_DENSE_SHIFTLESS_PRESET && !C::HAO_DIRECT_MX_DUAL_ISSUER &&
         ((C::SOFTMAX_STAGE0_REGS == 200 && C::SOFTMAX_REGS == 208 &&
@@ -9858,8 +9862,13 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
          (C::SOFTMAX_STAGE0_REGS == 184 && C::SOFTMAX_REGS == 184 &&
           C::CORRECTION_ACTIVE_REGS == 96));
     constexpr bool use_dense_producer_registers =
-        C::PRODUCER_REGS == 48 && (guarded_producer_registers || shiftless_producer_registers);
-    constexpr int producer_group_registers = shiftless_producer_registers ? 48 : 64;
+        C::PRODUCER_REGS == 48 &&
+        (guarded_producer_registers || software_guarded_producer_registers || shiftless_producer_registers);
+    constexpr int producer_group_registers = guarded_producer_registers ? 64 : 48;
+    static_assert(!use_dense_producer_registers ||
+        C::SOFTMAX_STAGE0_REGS + C::SOFTMAX_REGS +
+        C::CORRECTION_ACTIVE_REGS + producer_group_registers <= 512,
+        "four warpgroup register quotas must fit the CTA register file");
     // Give ptxas a warp-uniform role index while keeping the physical warp numbering.
     const int warp_id = use_dense_producer_registers
         ? __shfl_sync(0xffffffffu, int(threadIdx.x) >> 5, 0)
