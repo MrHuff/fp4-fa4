@@ -556,6 +556,7 @@ pybind11::dict read_hao_direct_topology() {
         hao_direct_config::HAO_DIRECT_MX_SHIFTLESS_SOFTMAX;
     out["mx_overflow_guard"] = hao_direct_config::HAO_DIRECT_DENSE_ONLINE_MX;
     out["mx_qk_scale_scan"] = hao_direct_config::HAO_DIRECT_CHECK_DENSE_QK_SCALES;
+    out["mx_shared_p_lookahead"] = hao_direct_config::HAO_DIRECT_SHARED_P_LOOKAHEAD;
     out["nv_shiftless_softmax"] =
         hao_direct_config::HAO_DIRECT_NV_SHIFTLESS_SOFTMAX;
     out["nv_shiftless_scale_lift"] =

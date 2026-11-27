@@ -114,6 +114,7 @@
         uniform_score_row = __shfl_sync(0xffffffffu, address, 0);
     }
     int score_phase = 0;
+    int prior_shared_p_phase = 1;
     int corr_producer_phase = 1;
     int q3_sum_consumer_phase = 0;
     int q3_checkpoint_empty_phase = 0;
@@ -3976,6 +3977,15 @@
             if constexpr (!FusedDenseScan) {
                 row_max = fmaxf(old_max, tile_max);
             }
+            if constexpr (C::HAO_DIRECT_SHARED_P_LOOKAHEAD) {
+                static_assert(FusedDenseScan && RetainQ0);
+                tensor_before_thread_sync();
+                if (hao_direct_publication_leader<C>()) {
+                    hao_direct_arrive_rank0<C>(sfqk_load[OppositeScaleStage]);
+                }
+                hao_direct_fp4pv_wait(shared_p_pv_done[Stage], prior_shared_p_phase);
+                prior_shared_p_phase ^= 1;
+            }
             const float correction =
                 n == 0
                     ? 1.0f
@@ -4016,14 +4026,22 @@
             };
             float tile_sum =
                 pack_quarter.template operator()<2>(scratch, quarter_max2);
+            if constexpr (C::HAO_DIRECT_SHARED_P_LOOKAHEAD) {
+                static_assert(GroupStores);
+                fp4pv_store_quantized_scores_group_mxfp4(
+                    shared_p[Stage], denom[2].words, warpgroup::laneid(), 2);
+                upstream_load_score_quarter_x32<3, C, false>(scratch, score_row_base, n, query_tile);
+            }
             uint32_t early_denom_words[4];
             if constexpr (!RetainQ0) {
                 upstream_load_score_quarter_x32<0, C>(
                     scratch, score_row_base, n, query_tile);
             }
-            tensor_before_thread_sync();
-            if (hao_direct_publication_leader<C>()) {
-                hao_direct_arrive_rank0<C>(sfqk_load[OppositeScaleStage]);
+            if constexpr (!C::HAO_DIRECT_SHARED_P_LOOKAHEAD) {
+                tensor_before_thread_sync();
+                if (hao_direct_publication_leader<C>()) {
+                    hao_direct_arrive_rank0<C>(sfqk_load[OppositeScaleStage]);
+                }
             }
             if constexpr (RetainQ0) {
                 if constexpr (C::HAO_DIRECT_MX_DENOM_EARLY_SMEM) {
@@ -4108,12 +4126,27 @@
                 }
             }
 
-            upstream_load_score_quarter_x32<3, C>(
-                scratch, score_row_base, n, query_tile);
+            if constexpr (C::HAO_DIRECT_SHARED_P_LOOKAHEAD) {
+                // Q0 was just encoded. Reuse those registers for Q1 while Q3
+                // is in flight, then release the entire raw score bank.
+                fp4pv_store_quantized_scores_group_mxfp4(
+                    shared_p[Stage], denom[0].words, warpgroup::laneid(), 0);
+                upstream_load_score_quarter_x32<1, C, false>(retained_q0, score_row_base, n, query_tile);
+                tensor_load_wait();
+                tensor_before_thread_sync();
+                if (warp::elect_leader()) arrive(shared_p_scores_read[Stage]);
+            } else {
+                upstream_load_score_quarter_x32<3, C>(scratch, score_row_base, n, query_tile);
+            }
             tile_sum += pack_quarter.template operator()<3>(scratch, quarter_max3);
             if constexpr (GroupStores && !C::HAO_DIRECT_GLOBAL_ANCHOR) {
                 // Q2 and Q3 are ready while the reader still has to encode Q1.
-                hao_direct_store_dense_p_half<1>(p_owned, reader_warp, denom);
+                if constexpr (C::HAO_DIRECT_SHARED_P_LOOKAHEAD) {
+                    fp4pv_store_quantized_scores_group_mxfp4(
+                        shared_p[Stage], denom[3].words, warpgroup::laneid(), 3);
+                } else {
+                    hao_direct_store_dense_p_half<1>(p_owned, reader_warp, denom);
+                }
             }
             if constexpr (
                 C::HAO_DIRECT_MX_EARLY_DIRECT_SCALE) {
@@ -4123,17 +4156,24 @@
                     reader_warp);
             }
             if constexpr (!C::HAO_DIRECT_EARLY_P) {
-                upstream_load_score_quarter_x32<1, C>(
-                    scratch, score_row_base, n, query_tile);
-                tile_sum +=
-                    pack_quarter.template operator()<1>(scratch, quarter_max1);
+                if constexpr (C::HAO_DIRECT_SHARED_P_LOOKAHEAD) {
+                    tile_sum += pack_quarter.template operator()<1>(retained_q0, quarter_max1);
+                } else {
+                    upstream_load_score_quarter_x32<1, C>(scratch, score_row_base, n, query_tile);
+                    tile_sum += pack_quarter.template operator()<1>(scratch, quarter_max1);
+                }
             }
 
             if constexpr (GroupStores && C::HAO_DIRECT_GLOBAL_ANCHOR) {
                 // The anchored schedule issues one TMEM store for all 128 probabilities.
                 hao_direct_store_dense_p_row(p_owned, denom);
             } else if constexpr (GroupStores) {
-                hao_direct_store_dense_p_half<0>(p_owned, reader_warp, denom);
+                if constexpr (C::HAO_DIRECT_SHARED_P_LOOKAHEAD) {
+                    fp4pv_store_quantized_scores_group_mxfp4(
+                        shared_p[Stage], denom[1].words, warpgroup::laneid(), 1);
+                } else {
+                    hao_direct_store_dense_p_half<0>(p_owned, reader_warp, denom);
+                }
                 // Lay out Q0, Q1, Q2, Q3 in ascending byte order in the scale word.
                 const uint32_t lo = __byte_perm(denom[0].scale_code, denom[1].scale_code, 0x4440);
                 const uint32_t hi = __byte_perm(denom[2].scale_code, denom[3].scale_code, 0x4440);
@@ -4141,8 +4181,8 @@
                     p_scale_owned, warpgroup::laneid(), __byte_perm(lo, hi, 0x5410));
             }
             if constexpr (C::HAO_DIRECT_DENSE_COMBINED_P) {
-                // The packed payload lives in TMEM and the scales live in shared
-                // memory. Publish both views before this lane releases the issuer.
+                // Publish the shared scales and any shared P payload before
+                // this lane releases the tensor-core issuer.
                 fp4pv_publish_shared_backing_proxy_only();
                 tensor_before_thread_sync();
                 arrive(p_first_o_rescaled[Stage]);

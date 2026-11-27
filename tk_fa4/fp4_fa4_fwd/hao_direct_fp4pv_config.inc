@@ -2245,6 +2245,22 @@ struct config_fp4pv_hao_direct
         HAO_DIRECT_MX_AFFINE_A >= 1.f && HAO_DIRECT_MX_AFFINE_A <= 2.f &&
         HAO_DIRECT_MX_AFFINE_B >= 0.f && HAO_DIRECT_MX_AFFINE_B <= 2.f;
     static constexpr bool HAO_DIRECT_FINITE_P_SCALE = false;
+    // Two ordinary dense score banks share their retired Q0 space with QK scales.
+    // The lookahead reader retains Q0 and Q2, streams Q3 and Q1, and publishes
+    // a complete P tile and scale word before the matching native MXFP4 PV.
+    static constexpr bool HAO_DIRECT_SHARED_P_LOOKAHEAD =
+        SEQ_LEN >= 49152 && HAO_DIRECT_CHECK_DENSE_QK_SCALES &&
+        HAO_DIRECT_SM103_LDRED && !HAO_DIRECT_GLOBAL_ANCHOR &&
+        !HAO_DIRECT_MX_Q3_CORR_WG && !HAO_DIRECT_MX_DUAL_Q3_CORR_WG &&
+        !HAO_DIRECT_MX_DUAL_Q3_SMEM_WG && !HAO_DIRECT_MX_DUAL_Q3_TMEM_WG &&
+        !HAO_DIRECT_MX_QK_SCALE_PRELOAD && !HAO_DIRECT_MX_QK_SCALE_OFFLOAD &&
+        !HAO_DIRECT_MX_Q1_SCALE_OFFLOAD && !HAO_DIRECT_MX_SOFTMAX_V_SCALE_PREFETCH_MASK &&
+        !HAO_DIRECT_MX_LOCAL_NATIVE_DEFERRED_SCALE && !HAO_DIRECT_DENOM_CORR_WG &&
+        !HAO_DIRECT_MX_Q1_MAX_INTERLEAVE && !HAO_DIRECT_MX_STAGE0_Q1_MAX_INTERLEAVE &&
+        !HAO_DIRECT_MX_Q2_MAX_INTERLEAVE && !HAO_DIRECT_MX_Q3_MAX_INTERLEAVE &&
+        !HAO_DIRECT_MX_HALF_PREFETCH_Q0 && !HAO_DIRECT_MX_HALF_PREFETCH_Q1 &&
+        !HAO_DIRECT_MX_HALF_PREFETCH_Q3 && !HAO_DIRECT_MX_DELAYED_HALF_Q2 &&
+        HAO_DIRECT_NV_QK_FOLDED_K64_SCALES;
 
 };
 

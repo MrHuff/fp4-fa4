@@ -625,7 +625,9 @@ struct hao_direct_pipeline_smem_layout {
         return align_up(offset) + bytes;
     }
     static constexpr int bytes() {
-        int offset = 0;
+        int offset = C::HAO_DIRECT_SHARED_P_LOOKAHEAD
+            ? C::QUERY_STAGES * int(sizeof(st_fp4e2m1_2<128, 64>))
+            : 0;
         offset = append(
             offset,
             C::QUERY_STAGES * int(sizeof(typename G::q_tile)));
@@ -3001,6 +3003,32 @@ __device__ __forceinline__ void hao_direct_issue_pv_mxfp4_tail(
            "r"(IDESC),
            "r"(p_sc.addr),
            "r"(v_sc.addr));
+}
+
+template <typename C, typename D, typename P, typename V, typename PScale, typename VScale>
+__device__ __forceinline__ void hao_direct_issue_pv_shared_mxfp4_n128(
+    D &out, P &p, V &v, PScale &p_scale, VScale &v_scale, uint32_t scale_base,
+    bool accumulate
+) {
+    static_assert(C::HAO_DIRECT_SHARED_P_LOOKAHEAD);
+    st_descriptor<P, 0> p_desc(p);
+    st_descriptor<V, 0> v_desc(v);
+    full_tt_fp8e8m0<16> p_sc(scale_base), v_sc(scale_base + 16);
+    hao_direct_load_mxfp4_scale_ranklocal(p_sc, p_scale);
+    hao_direct_load_mxfp4_scale_ranklocal(v_sc, v_scale);
+    auto issue = [&]<int Half>(bool keep_output) {
+        constexpr uint32_t idesc = detail::tcgen05::instruction_descriptor<
+            typename D::T, fp4e2m1_2, fp8e8m0, C::Mb, C::Dvo, false, Half * 2>();
+        fp4pv_publish_shared_backing_proxy_only();
+        asm volatile(
+            "{.reg .pred acc; setp.ne.b32 acc, %6, 0;\n\t"
+            "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.scale_vec::2X "
+            "[%0], %1, %2, %3, [%4], [%5], acc;}"
+            :: "r"(out.addr), "l"(p_desc.chunk_descriptor(Half)), "l"(v_desc.chunk_descriptor(Half)),
+               "r"(idesc), "r"(p_sc.addr), "r"(v_sc.addr), "r"(int(keep_output)));
+    };
+    issue.template operator()<0>(accumulate);
+    issue.template operator()<1>(true);
 }
 
 template <
@@ -9192,6 +9220,11 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
 
     extern __shared__ int shm[];
     tma_swizzle_allocator al(shm);
+    using SharedP = st_fp4e2m1_2<128, 64>;
+    SharedP *shared_p = nullptr;
+    if constexpr (C::HAO_DIRECT_SHARED_P_LOOKAHEAD) {
+        shared_p = &al.allocate<SharedP, C::QUERY_STAGES>()[0];
+    }
     typename G::q_tile (&q_smem)[C::QUERY_STAGES] =
         al.allocate<typename G::q_tile, C::QUERY_STAGES>();
     typename G::q_sc_tile (&q_sc_smem)[C::QUERY_STAGES] =
@@ -9337,6 +9370,8 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
 #endif
     __shared__ semaphore p_first_o_rescaled[2];
     __shared__ semaphore p_tail[2];
+    __shared__ semaphore shared_p_pv_done[2];
+    __shared__ semaphore shared_p_scores_read[2];
     __shared__ semaphore d64_p_first_reusable[2];
     __shared__ semaphore d64_p_tail_reusable[2];
 #if TK_HAO_DIRECT_FP4PV_SM103_GROUP2
@@ -9419,6 +9454,10 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                 init_semaphore(d64_p_tail_reusable[stage], 0, 1);
             }
             init_semaphore(score_full[stage], 0, 1);
+            if constexpr (C::HAO_DIRECT_SHARED_P_LOOKAHEAD) {
+                init_semaphore(shared_p_pv_done[stage], 0, 1);
+                init_semaphore(shared_p_scores_read[stage], 0, 4);
+            }
             init_semaphore(q1_scale_full[stage], 0, 4);
             init_semaphore(output_full[stage], 0, 1);
             constexpr int correction_arrivals = C::HAO_DIRECT_DENSE_ONLINE_MX ? C::Mb : 4;
@@ -10413,6 +10452,9 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                         q_empty[stage], q_producer_phase);
                 }
                 q_producer_initialized[stage] = true;
+            } else if constexpr (C::HAO_DIRECT_SHARED_P_LOOKAHEAD) {
+                hao_direct_fp4pv_wait(q_empty[stage], q_producer_phase);
+                __syncwarp();
             } else {
                 wait(q_empty[stage], q_producer_phase);
             }
@@ -11120,7 +11162,75 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
             }
         };
 
-        if constexpr (
+        if constexpr (C::HAO_DIRECT_SHARED_P_LOOKAHEAD) {
+            int scores_read_phase[2] = {0, 0};
+            auto wait_for_scores = [&]<int Stage>() {
+                if (leader) {
+                    hao_direct_fp4pv_wait(shared_p_scores_read[Stage], scores_read_phase[Stage]);
+                }
+                scores_read_phase[Stage] ^= 1;
+            };
+            auto issue_shared_pv = [&]<int Stage, bool OppositeScaleBank>(int v_slot, int n) {
+                if (leader) {
+                    hao_direct_fp4pv_wait(p_first_o_rescaled[Stage], p_phase);
+                    tensor_after_thread_sync();
+                    constexpr uint32_t ScaleBase = ((Stage == 0) ^ OppositeScaleBank) ? S0 : S1;
+                    hao_direct_issue_pv_shared_mxfp4_n128<C>(
+                        Stage == 0 ? output0 : output1, shared_p[Stage], kv_payload[v_slot].v,
+                        p_sc_smem[Stage], kv_scale[v_slot].v, ScaleBase, n != 0);
+                    detail::tcgen05::commit<1>(shared_p_pv_done[Stage]);
+                }
+            };
+            for (int job = hao_direct_logical_job_start<C>(); job < C::LOGICAL_JOBS;
+                 job += hao_direct_logical_job_stride<C>()) {
+                const int first_k = wait_kv_item(kv_consumer_item++);
+                if (leader) hao_direct_fp4pv_wait(q_full[0], q_consumer_phase);
+                issue_qk.template operator()<0>(first_k, sfqk_phase);
+                if (leader) hao_direct_fp4pv_wait(q_full[1], q_consumer_phase);
+                issue_qk.template operator()<1>(first_k, sfqk_phase);
+                if (leader) detail::tcgen05::commit<1>(kv_empty_at(first_k));
+                q_consumer_phase ^= 1;
+                sfqk_phase ^= 1;
+
+                for (int n = 0; n + 1 < C::N_TILES; ++n) {
+                    const int v_slot = wait_kv_item(kv_consumer_item);
+                    const int next_k = wait_kv_item(kv_consumer_item + 1);
+                    // All raw scores are in registers; the next QK can overwrite
+                    // this score bank while software completes the current SMEM P.
+                    wait_for_scores.template operator()<0>();
+                    issue_qk.template operator()<0>(next_k, sfqk_phase);
+                    issue_shared_pv.template operator()<0, true>(v_slot, n);
+                    wait_for_scores.template operator()<1>();
+                    issue_qk.template operator()<1>(next_k, sfqk_phase);
+                    issue_shared_pv.template operator()<1, true>(v_slot, n);
+                    if (leader) {
+                        detail::tcgen05::commit<1>(kv_empty_at(v_slot));
+                        detail::tcgen05::commit<1>(kv_empty_at(next_k));
+                    }
+                    kv_consumer_item += 2;
+                    sfqk_phase ^= 1;
+                    p_phase ^= 1;
+                }
+
+                const int last_v = wait_kv_item(kv_consumer_item++);
+                wait_for_scores.template operator()<0>();
+                issue_shared_pv.template operator()<0, false>(last_v, C::N_TILES - 1);
+                if (leader) detail::tcgen05::commit<1>(output_full[0]);
+                wait_for_scores.template operator()<1>();
+                issue_shared_pv.template operator()<1, false>(last_v, C::N_TILES - 1);
+                if (leader) {
+                    detail::tcgen05::commit<1>(output_full[1]);
+                    detail::tcgen05::commit<1>(kv_empty_at(last_v));
+                    // Do not allow the persistent producer to install the next
+                    // query pair until every QK that references this pair retired.
+                    hao_direct_fp4pv_wait(shared_p_pv_done[1], p_phase);
+                    tensor_after_thread_sync();
+                    arrive(q_empty[0]);
+                    arrive(q_empty[1]);
+                }
+                p_phase ^= 1;
+            }
+        } else if constexpr (
             C::HAO_DIRECT_SM103_GROUP2 &&
             C::QUERY_STAGES == 1) {
             static_assert(!C::HAO_DIRECT_DENOM_CORR_WG);

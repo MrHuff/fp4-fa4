@@ -75,6 +75,10 @@ DIRECTP_EXTENSION=/tmp/directp_fast.so \
   python3 -m unittest discover -s tests -p test_direct_p_dense_forward.py -v
 ```
 
+To exercise the long-sequence B300 path, rebuild with
+`HAO_SEQ_LEN=49152 HAO_HEADS=2 HAO_PHYSICAL_GRID_CAP=1` and run the same tests.
+This makes one CTA reuse the query buffers and checks scale changes during CUDA graph replay.
+
 For an original-speed comparison, pass `HAO_FP4PV_MX_OVERFLOW_GUARD=0`
 to the same Make command. This compiles the original shiftless policy, which
 can produce non-finite outputs on large logits. The default is `1`. Use

@@ -129,11 +129,14 @@ class TestDenseDirectP(unittest.TestCase):
         self.assertEqual(top["heads"], top["kv_heads"])
         self.assertGreaterEqual(top["seqlen"], 256)
         self.assertEqual(top["debug_lse_stat"], 0)
+        cases = [
+            "positive", "negative", "late_maximum", "ordinary", "stage_rescale",
+            "lane_rescale", "quarter_scales", "rotated_quarter_scales",
+        ]
+        if top.get("mx_shared_p_lookahead"):
+            cases.append("next_query_pair")
         with patch.dict(os.environ, {"TK_FA4_FP4PV_FWD_CONFIG": top["route"]}):
-            for case in (
-                "positive", "negative", "late_maximum", "ordinary", "stage_rescale",
-                "lane_rescale", "quarter_scales", "rotated_quarter_scales",
-            ):
+            for case in cases:
                 with self.subTest(case=case):
                     self.check_case(ext, top, case)
 
@@ -168,12 +171,21 @@ class TestDenseDirectP(unittest.TestCase):
             for dest, values in ((k, [-3, 1, 3, -1]), (v, [1, -2, 4, -0.5])):
                 quarters = dest.new_tensor(values).roll(offset)
                 dest.view(-1, 4, 32).copy_(quarters.view(1, 4, 1))
+        elif case == "next_query_pair":
+            # Consecutive jobs use opposite queries. The favored 32 keys rotate
+            # on every tile so using scores from the next QK changes their V.
+            query_group = 256
+            q.fill_(1)
+            q.view(-1, query_group)[1::2] = -1
+            tile = torch.arange(seq // 128, device="cuda")
+            for dest, low, high in ((k, -2, 3), (v, -1, 1)):
+                dest.fill_(low)
+                dest.view(-1, 4, 32)[tile, tile % 4] = high
         elif case in ("stage_rescale", "lane_rescale"):
-            # Alternate signs between stages or between adjacent lanes. On
-            # each new extremum only the rows of one sign rescale prior V.
+            # A new extremum rescales only one sign of Q.
             query_group = 128 if case == "stage_rescale" else 1
             q.fill_(1)
-            q.view(-1, 2, query_group)[:, 1] = -1
+            q.view(-1, query_group)[1::2] = -1
             k.zero_()
             k[0], k[seq // 4], k[seq // 2], k[-2] = 1, -2, 2, 4
             v.fill_(1)
@@ -200,7 +212,7 @@ class TestDenseDirectP(unittest.TestCase):
             0x38, device="cuda", dtype=torch.uint8,
         )
         v_bshd = v.view(1, seq, 1, 1).expand(batch, seq, heads, dim)
-        if case in ("stage_rescale", "lane_rescale"):
+        if case in ("stage_rescale", "lane_rescale", "next_query_pair"):
             stripes = v.new_tensor([1, -2, 4, -0.5, -1, 2, -4, 0.5]).repeat_interleave(16)
             v_bshd = v_bshd * stripes
             expected_o = expected_o[:, None] * stripes
@@ -218,10 +230,11 @@ class TestDenseDirectP(unittest.TestCase):
             p.k_fp4_bhsd, p.k_scale_prepared, p.k_global_scale,
             p.v_fp4_bhds, p.v_scale_prepared, out, lse, 0, True, True,
         )
-        output_groups = out.unflatten(1, (-1, 2, query_group)).unbind(2)
-        lse_groups = lse.unflatten(-1, (-1, 2, query_group)).unbind(-2)
-        for i, (actual_o, actual_lse) in enumerate(zip(output_groups, lse_groups)):
-            actual_o = actual_o.float()
+        output_groups = out.unflatten(1, (-1, query_group))
+        lse_groups = lse.unflatten(-1, (-1, query_group))
+        for i in range(2):
+            actual_o = output_groups[:, i::2].float()
+            actual_lse = lse_groups[..., i::2, :]
             # Ordinary rows mix two nonzero probabilities in an MXFP4 block.
             # Their represented weights depend on the policy's K/V order.
             torch.testing.assert_close(
