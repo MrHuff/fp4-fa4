@@ -4313,7 +4313,9 @@
             g, 16 + reader_warp, 99);
     }
 
-    if (warp::elect_leader()) {
-        arrive(tmem_dealloc);
+    if constexpr (!C::HAO_DIRECT_DENSE_SM103_READER) {
+        if (warp::elect_leader()) {
+            arrive(tmem_dealloc);
+        }
     }
 }

@@ -8165,6 +8165,14 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
         // exp2 and the qualified affine map therefore round to positive zero.
         if constexpr (C::HAO_DIRECT_MX_SKIP_ZERO_SCALE_MASK || C::HAO_DIRECT_FINITE_P_SCALE) {
             // The E8M0 scale determines whether this payload contributes.
+        } else if constexpr (GroupStores && C::HAO_DIRECT_DENSE_SM103_READER) {
+            // Keep the ordinary packed words on their direct path to the P store.
+            if (!dense_scale.valid) [[unlikely]] {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    words[i] = 0;
+                }
+            }
         } else if constexpr (C::HAO_DIRECT_MX_SCALE_SELECT == 0) {
             if (e8m0 == 0) {
                 words[0] = 0;
@@ -9575,7 +9583,9 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                 0,
                 C::HAO_DIRECT_MX_DUAL_ISSUER ? 2 : 1);
         }
-        init_semaphore(tmem_dealloc, 0, 12);
+        if constexpr (!C::HAO_DIRECT_DENSE_SM103_READER) {
+            init_semaphore(tmem_dealloc, 0, 12);
+        }
         if constexpr (C::HAO_DIRECT_SM103_GROUP2) {
             #pragma unroll
             for (int stage = 0; stage < C::KV_STAGES; ++stage) {
@@ -12329,7 +12339,8 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
             hao_direct_n96_lifecycle_stamp<C>(g, 61, 26);
             hao_direct_group2_trap<C>(g, 26);
         }
-        if (!C::HAO_DIRECT_MX_DUAL_ISSUER || warp_id == 12) {
+        if (!C::HAO_DIRECT_DENSE_SM103_READER &&
+            (!C::HAO_DIRECT_MX_DUAL_ISSUER || warp_id == 12)) {
             hao_direct_n96_lifecycle_stamp<C>(g, 33, 1);
             hao_direct_fp4pv_wait(tmem_dealloc, 0);
             hao_direct_n96_lifecycle_stamp<C>(g, 33, 2);
@@ -13466,8 +13477,10 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
             epi_producer_phase ^= 1;
         }
 
-        if (warp::elect_leader()) {
-            arrive(tmem_dealloc);
+        if constexpr (!C::HAO_DIRECT_DENSE_SM103_READER) {
+            if (warp::elect_leader()) {
+                arrive(tmem_dealloc);
+            }
         }
     } else if (warp_id == 13) {
         warpgroup::decrease_registers<C::AUXILIARY_REGS>();
@@ -13626,7 +13639,29 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
     constexpr bool dense_shiftless =
         C::HAO_DIRECT_NONCAUSAL && C::Dqk == 128 && C::Dvo == 128 &&
         C::HAO_DIRECT_NVFP4_QK && C::HAO_DIRECT_MXFP4_PV && C::HAO_DIRECT_MX_SHIFTLESS_SOFTMAX;
-    if constexpr (C::HAO_DIRECT_SM103_GROUP2 || C::HAO_DIRECT_DENSE_ONLINE_MX || dense_shiftless) {
+    if constexpr (C::HAO_DIRECT_DENSE_SM103_READER) {
+        // The eight reader and four correction warps drain their last TMEM
+        // operations. Correction acquired the final PV commit before reading
+        // its output. Warp 0 owns the allocation and waits for all 12 warps.
+        constexpr int TmemReleaseBarrier = 10;
+        constexpr int TmemUsers = 12 * WARP_THREADS;
+        if (warp_id < 12) {
+            tensor_load_wait();
+            tensor_store_wait();
+            tensor_before_thread_sync();
+            if (warp_id != 0) {
+                asm volatile(
+                    "barrier.cta.arrive %0, %1;"
+                    :: "n"(TmemReleaseBarrier), "n"(TmemUsers) : "memory");
+            }
+        }
+        if (warp_id == 0) {
+            asm volatile(
+                "barrier.cta.sync %0, %1;"
+                :: "n"(TmemReleaseBarrier), "n"(TmemUsers) : "memory");
+            tensor_after_thread_sync();
+        }
+    } else if constexpr (C::HAO_DIRECT_SM103_GROUP2 || C::HAO_DIRECT_DENSE_ONLINE_MX || dense_shiftless) {
         tensor_load_wait();
         tensor_store_wait();
         tensor_before_thread_sync();

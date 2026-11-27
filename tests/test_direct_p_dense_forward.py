@@ -91,8 +91,9 @@ class TestDenseDirectP(unittest.TestCase):
             not top["causal"] and top["dqk"] == top["dvo"] == top["key_tile"] == 128
             and top["qk_format"] == "nvfp4_e4m3_block16"
             and top["pv_format"] == "mxfp4_e8m0_block32" and top["mx_quantized_denom"]
+            and top["mx_denom_words"] == 4 and not top["fake_denom_ceiling"]
         ):
-            self.skipTest("requires dense D128 NVFP4 QK and MXFP4 PV with a quantized denominator")
+            self.skipTest("requires dense D128 NVFP4 QK and MXFP4 PV with a full quantized denominator")
 
         batch, seq, heads, kv_heads = (top[k] for k in ("batch", "seqlen", "heads", "kv_heads"))
         # Every key has the same V in a given head and channel. Each output
