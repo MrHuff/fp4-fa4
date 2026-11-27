@@ -1880,7 +1880,9 @@
                         scratch, n, query_tile);
                     if constexpr (
                         C::HAO_DIRECT_MX_GLOBAL_ANCHOR128) {
-                        if (n == 0) {
+                        // Retain Q1 and the upper half of Q2 before releasing
+                        // this dense score bank to the opposite QK scale writer.
+                        if (C::HAO_DIRECT_NONCAUSAL || n == 0) {
                             upstream_load_score_quarter_half_x16<
                                 2, 1, C, false>(
                                     delayed_q2,
@@ -1893,12 +1895,14 @@
                                     score_row_base,
                                     n,
                                     query_tile);
-                            upstream_load_score_quarter_x32<
-                                3, C, false>(
-                                    retained_anchor_q3,
-                                    score_row_base,
-                                    n,
-                                    query_tile);
+                            if (n == 0) {
+                                upstream_load_score_quarter_x32<
+                                    3, C, false>(
+                                        retained_anchor_q3,
+                                        score_row_base,
+                                        n,
+                                        query_tile);
+                            }
                             tensor_load_wait();
                         }
                     }
@@ -1953,7 +1957,7 @@
                             }
                         } else if constexpr (
                             C::HAO_DIRECT_MX_GLOBAL_ANCHOR128) {
-                            if (n != 0) {
+                            if (!C::HAO_DIRECT_NONCAUSAL && n != 0) {
                                 upstream_load_score_quarter_x32<
                                     1, C, false>(
                                         prefetched_q1,
@@ -2353,7 +2357,7 @@
                             }
                         } else if constexpr (
                             C::HAO_DIRECT_MX_GLOBAL_ANCHOR128) {
-                            if (n != 0) {
+                            if (!C::HAO_DIRECT_NONCAUSAL && n != 0) {
                                 upstream_load_score_quarter_half_x16<
                                     2, 1, C, false>(
                                         delayed_q2,

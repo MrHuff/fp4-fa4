@@ -62,6 +62,50 @@ def pack_qk(rows, batch, heads, dim):
     os.getenv("DIRECTP_EXTENSION"), "set DIRECTP_EXTENSION to run the GPU kernel"
 )
 class TestDenseDirectP(unittest.TestCase):
+    def test_wan_sampled_anchor_retains_all_four_score_quarters(self):
+        path = Path(os.environ["DIRECTP_EXTENSION"])
+        ext = load(path, os.getenv("DIRECTP_MODULE", path.name.split(".")[0]))
+        top = ext.read_hao_direct_topology()
+        if not (
+            top["mx_global_anchor128"] and top["mx_shiftless_softmax"]
+            and not top["causal"] and top["dqk"] == top["dvo"] == top["key_tile"] == 128
+            and (top["mx_global_anchor_margin_log2"], top["mx_stored_scale_shift_log2"])
+            in ((110, 16), (112, 14))
+        ):
+            self.skipTest("requires the Wan bundle's shiftless 128-key anchor")
+
+        batch, seq, heads, kv_heads = (top[k] for k in ("batch", "seqlen", "heads", "kv_heads"))
+        tiles = seq // 128
+        scale_pages = 1 if top["nv_qk_compact_folded_scales"] else 2
+
+        def filled(shape, byte, dtype):
+            return torch.full(shape, byte, device="cuda", dtype=torch.uint8).view(dtype)
+
+        fp4, scale_dtype = torch.float4_e2m1fn_x2, torch.float8_e4m3fn
+        q = filled((batch, heads, seq, 64), 0x22, fp4)
+        k = filled((batch, kv_heads, seq, 64), 0x22, fp4)
+        qs = filled((batch, tiles, heads * scale_pages, 512), 0x38, scale_dtype)
+        ks = filled((batch, 2 * tiles, kv_heads * scale_pages, 512), 0x38, scale_dtype)
+        q_global = torch.ones((batch, heads), dtype=torch.float32, device="cuda")
+        k_global = torch.ones((batch, kv_heads), dtype=torch.float32, device="cuda")
+        # Every score is equal. A repeated identity V tile exposes the weight
+        # of each key position in a different output channel, including Q1 and Q2.
+        identity = torch.eye(128, device="cuda", dtype=torch.uint8) * 7
+        v = (identity[:, ::2] | (identity[:, 1::2] << 4)).repeat(1, tiles)
+        v = v.expand(batch, kv_heads, 128, seq // 2).contiguous().view(fp4)
+        vs = filled((batch, tiles, kv_heads, 512), 127, scale_dtype)
+        out = torch.empty((batch, seq, heads, 128), dtype=torch.bfloat16, device="cuda")
+        lse = torch.empty((batch, heads, 1, seq), dtype=torch.float32, device="cuda")
+        with patch.dict(os.environ, {"TK_FA4_FP4PV_FWD_CONFIG": top["route"]}):
+            for save_lse in (True, False):
+                out.fill_(math.nan)
+                lse.fill_(math.nan if save_lse else 17.0)
+                ext.forward_hao_direct_fp4pv(
+                    q, qs, q_global, k, ks, k_global, v, vs, out, lse, 0, True, save_lse
+                )
+                self.assertTrue((out == 1.0 / 128).all().item())
+                self.assertTrue((lse.isfinite() if save_lse else lse == 17.0).all().item())
+
     def test_scale_changes_in_cuda_graph(self):
         path = Path(os.environ["DIRECTP_EXTENSION"])
         ext = load(path, os.getenv("DIRECTP_MODULE", path.name.split(".")[0]))
