@@ -81,9 +81,10 @@ This makes one CTA reuse the query buffers and checks scale changes during CUDA 
 
 To time the shiftless policy, pass `HAO_FP4PV_MX_OVERFLOW_GUARD=0` to the
 same Make command. This policy can produce non-finite outputs on large logits.
-The default is `1`. Use
-`make -B` when reusing an explicit `OUT` path. For side-by-side runs, give
-each build its own `MODULE` and `OUT`, or use the distinct default names.
+The default is `1`. Use `make -B` when reusing an explicit `OUT` path.
+Guard-on and guard-off builds have distinct default module names. To load
+several shapes or policies in one process, give each build a unique
+`MODULE` and `OUT` and set `HAO_KERNEL_SYMBOL_TAG` to that module name.
 The loaded extension reports the active mode in
 `read_hao_direct_topology()["mx_overflow_guard"]`. Use commit `b15a85e` to
 replay the November bug report at its reported revision. The current shiftless
@@ -91,10 +92,26 @@ build retains all four score quarters in the 128-key Wan anchor and waits for
 the final output reads before releasing tensor memory. Run each revision in a
 fresh Python process when its bundle uses the same module names.
 
-For captured calls, use the harness's batch, truncated sequence length, head
-count, and policy. The Wan bundle builder accepts `--overflow-guard 0`
-and writes `manifest-shiftless.json`. Its default guarded build writes
-`manifest.json`.
+For captured calls, set the Make variables to the comparison shape. The
+long Wan2.2 and MiniMax-H3 replays use `HAO_SEQ_LEN=75520 HAO_HEADS=40`
+and `HAO_SEQ_LEN=73472 HAO_HEADS=56`, respectively, with batch 1 and
+head dimension 128. The following settings reproduce the four dense routes.
+
+| Route | `HAO_FP4PV_MX_POLICY` | Additional Make variables | K/V input order |
+|---|---|---|---|
+| Public fast | `fast` | Defaults | Original |
+| Wan fast | `fast` | `HAO_FP4PV_MX_AFFINE_A_OVERRIDE=1.6f HAO_FP4PV_MX_AFFINE_B_OVERRIDE=0.95f` | Original |
+| Public accurate | `accurate` | Defaults | 32 sampled keys first |
+| Wan 14B anchored | `balanced` | `HAO_FP4PV_MX_GLOBAL_ANCHOR32_OVERRIDE=0 HAO_FP4PV_MX_GLOBAL_ANCHOR128_OVERRIDE=1 HAO_FP4PV_MX_MODE23_NATIVE_DENSITY_OVERRIDE=1 HAO_FP4PV_MX_STORED_SCALE_SHIFT_LOG2_OVERRIDE=14 HAO_FP4PV_MX_GLOBAL_ANCHOR_MARGIN_LOG2_OVERRIDE=112` | 128 sampled keys first |
+
+Use the same K/V permutation and quantized operands for both guard settings.
+The online build uses an exact running maximum and ignores the sampled margin.
+The public input adapter applies the K/V permutation before quantization and
+selects the Q/K scale layout from the extension topology.
+
+The Wan2.1 bundle builder targets sequence length 7,680. Its default guarded
+build writes `manifest.json`. Passing `--overflow-guard 0` writes
+`manifest-shiftless.json` for the same model.
 
 ## Quick verification
 
