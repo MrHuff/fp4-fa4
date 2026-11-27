@@ -68,12 +68,19 @@ environment active, this B300 example builds and tests a two-tile input.
 
 ```bash
 git submodule update --init ThunderKittens
+make -B -C TK_quantisation/mxfp4_v3 GPU=B300
+python3 -m unittest discover -s tests -p test_mxfp4_quant_store_lifetime.py -v
 make -B -C tk_fa4/fp4_fa4_fwd -f Makefile.hao_direct_fp4pv \
   GPU=B300 HAO_BATCH=1 HAO_SEQ_LEN=256 HAO_HEADS=1 HAO_HEAD_DIM=128 \
   HAO_FP4PV_MX_POLICY=fast MODULE=directp_fast OUT=/tmp/directp_fast.so
 DIRECTP_EXTENSION=/tmp/directp_fast.so \
   python3 -m unittest discover -s tests -p test_direct_p_dense_forward.py -v
 ```
+
+Rebuild the MXFP4 V quantizer when preparing inputs from BF16. Earlier
+builds could overwrite a shared output tile while an asynchronous store
+was still reading it. For comparisons starting from packed tensors, use
+the same V payload and scales for every attention kernel.
 
 To exercise the long-sequence B300 path, rebuild with
 `HAO_SEQ_LEN=49152 HAO_HEADS=2 HAO_PHYSICAL_GRID_CAP=1` and run the same tests.

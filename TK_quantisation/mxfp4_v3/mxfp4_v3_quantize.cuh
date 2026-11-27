@@ -296,6 +296,14 @@ __device__ __forceinline__ void quantize_chunk_pipelined(
         // Wait for current tile
         mbarrier_wait_parity_acquire_cta_shared_cta(&in_mbar[t], mbar_phase);
 
+        // Before reusing this shared slot, the thread that issued the
+        // previous stores waits for the older group to release its source.
+        // Every writer observes that completion before changing the slot.
+        if (t >= BUFFS_OUT) {
+            if (leading) cp_async_bulk_wait_group_read<BUFFS_OUT - 1>();
+            __syncthreads();
+        }
+
         // Quantize
         mx_rowwise_quantize<MODE>(sIn_ptr, sOut_ptr, scale_buf,
                            stage_Y, stage_X, t, buff_out);

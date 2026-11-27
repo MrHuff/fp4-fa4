@@ -99,7 +99,7 @@ EXPECTED_HAO_NON_CODE_OMISSIONS = [
 ]
 EXPECTED_MATERIALIZED_TREES = {
     "tk_fa4": "d423c82ebd97e954254a801d42d59f4aa34aff83",
-    "TK_quantisation": "e26f1b83d85f9805dcbe726afe2b464450cac84c",
+    "TK_quantisation": "497760ff71885fb4c8b72ed41f9eac4c1d3e5958",
     "baseline_kernels": "5242c6d77a09cbd415b6d11e100657e0810aa4dd",
     "fused_ops": "efb0668033a9eeee8a95b21759664d6d49f5decc",
     "qutlass_binding": "32332ed7b0d26971bb0873647d154eb8fdc6aa65",
