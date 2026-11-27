@@ -732,7 +732,8 @@ __device__ __forceinline__ void hao_direct_correct_output_stripe(
             }
         }
         tensor_store_wait();
-        tensor_after_thread_sync();
+        // Publish the corrected accumulator before signaling readiness for PV.
+        tensor_before_thread_sync();
     }
 }
 
@@ -6584,7 +6585,7 @@ hao_direct_accumulate_mxfp4_scaled_mass_log_domain(
 
 struct hao_direct_dense_denom_quarter {
     uint32_t words[4];
-    float scale;
+    uint32_t scale_code;
 
     __device__ __forceinline__ float mass() {
         // Keep the register-only reduction behind the tensor-core handoff.
@@ -6597,9 +6598,38 @@ struct hao_direct_dense_denom_quarter {
         const int encoded = hao_direct_qsum_x2_packed_bytes<0x4b000000>(words);
         const float normalized = __fmaf_rn(
             __int_as_float(encoded), normalizer, -(0x1p23f * normalizer));
+        const float scale = __uint_as_float(scale_code << 23);
         return __fmul_rn(scale, normalized);
     }
 };
+
+template <int Half, typename P>
+__device__ __forceinline__ void hao_direct_store_dense_p_half(
+    const P &p, int reader_warp, const hao_direct_dense_denom_quarter (&quarters)[4]
+) {
+    static_assert(Half == 0 || Half == 1);
+    const auto &first = quarters[2 * Half].words;
+    const auto &second = quarters[2 * Half + 1].words;
+    const uint32_t addr = p.addr + (reader_warp * 32 << 16) + Half * 8;
+    asm volatile(
+        "tcgen05.st.sync.aligned.32x32b.x8.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+        :: "r"(addr), "r"(first[0]), "r"(first[1]), "r"(first[2]), "r"(first[3]),
+           "r"(second[0]), "r"(second[1]), "r"(second[2]), "r"(second[3]));
+}
+
+template <typename P>
+__device__ __forceinline__ void hao_direct_store_dense_p_row(
+    const P &p, const hao_direct_dense_denom_quarter (&quarters)[4]
+) {
+    float2 packed[8];
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const auto &w = quarters[q].words;
+        packed[2 * q] = {__uint_as_float(w[0]), __uint_as_float(w[1])};
+        packed[2 * q + 1] = {__uint_as_float(w[2]), __uint_as_float(w[3])};
+    }
+    hao_direct_restore_regs_x16_to_tmem_async(p.addr, packed);
+}
 
 struct hao_direct_dense_mx_scale {
     int stored;
@@ -6731,6 +6761,7 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
          (1 << (Quarter >> 1))) != 0;
     constexpr bool DeferredDenseMass =
         std::is_same_v<PackedOutput, hao_direct_dense_denom_quarter *>;
+    constexpr bool GroupStores = DeferredDenseMass && C::HAO_DIRECT_DENSE_GROUP_P_STORES;
     static_assert(!DeferredDenseMass ||
                   (!reuse_pair_scale && !CapturePackedWords && !PreparedAnchorAffine &&
                    !CaptureScaleByte && !InterleaveExactMax && !RebaseInterleavedScale &&
@@ -8266,7 +8297,7 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
     } else if constexpr (C::HAO_DIRECT_MX_DIRECT_SCALE_SCRATCH) {
         hao_direct_store_mxfp4_scale_byte_linear(
             p_scale, row, Quarter, stored_e8m0);
-    } else {
+    } else if constexpr (!GroupStores || C::HAO_DIRECT_GLOBAL_ANCHOR) {
         fp4pv_store_mxfp4_scale_byte_swizzled(
             p_scale, row, Quarter, stored_e8m0);
     }
@@ -8276,13 +8307,10 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
             packed_output[word] = words[word];
         }
     }
-    hao_direct_store_p_nvfp4_quarter_tmem<Quarter>(
-        p,
-        reader_warp,
-        words[0],
-        words[1],
-        words[2],
-        words[3]);
+    if constexpr (!GroupStores) {
+        hao_direct_store_p_nvfp4_quarter_tmem<Quarter>(
+            p, reader_warp, words[0], words[1], words[2], words[3]);
+    }
     const float group_scale =
         __uint_as_float(static_cast<uint32_t>(stored_e8m0) << 23);
     if constexpr (DeferredDenseMass) {
@@ -8290,7 +8318,7 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
         for (int word = 0; word < 4; ++word) {
             packed_output->words[word] = words[word];
         }
-        packed_output->scale = group_scale;
+        packed_output->scale_code = stored_e8m0;
         return 0.0f;
     }
     if constexpr (C::HAO_DIRECT_MX_DUAL_LSE_DENOM) {
@@ -9287,10 +9315,10 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
         for (int stage = 0; stage < 2; ++stage) {
             init_semaphore(q_full[stage], 0, 1);
             init_semaphore(q_empty[stage], 0, 1);
-            // Four readers publish P. During ordinary guarded tiles, every
-            // correction lane also releases its read of the factor slot.
+            // Each reader lane publishes P and each correction lane releases
+            // the factor slot. At job boundaries, leaders supply bulk credits.
             constexpr int p_arrivals = C::HAO_DIRECT_DENSE_COMBINED_P
-                ? 4 + C::Mb
+                ? 2 * C::Mb
                 : (C::HAO_DIRECT_MX_SHIFTLESS_CORR_BYPASS ? 4 : 8) *
                     (C::HAO_DIRECT_SM103_GROUP2 ? 2 : 1);
             init_semaphore(
@@ -10786,6 +10814,10 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                 hao_direct_fp4pv_wait(
                     p_first_o_rescaled[Stage],
                     p_phase);
+                if constexpr (C::HAO_DIRECT_DENSE_COMBINED_P) {
+                    // tcgen05.cp reads the P scales through the async proxy.
+                    fp4pv_publish_shared_backing_proxy_only();
+                }
                 if constexpr (
                     C::HAO_DIRECT_MXFP4_PV ||
                     ((C::HAO_DIRECT_NV_SOFTMAX_V_SCALE_PREFETCH_MASK |

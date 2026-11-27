@@ -71,7 +71,10 @@ class TestDenseDirectP(unittest.TestCase):
         self.assertGreaterEqual(top["seqlen"], 256)
         self.assertEqual(top["debug_lse_stat"], 0)
         with patch.dict(os.environ, {"TK_FA4_FP4PV_FWD_CONFIG": top["route"]}):
-            for case in ("positive", "negative", "late_maximum", "ordinary", "stage_rescale", "lane_rescale"):
+            for case in (
+                "positive", "negative", "late_maximum", "ordinary", "stage_rescale",
+                "lane_rescale", "quarter_scales", "rotated_quarter_scales",
+            ):
                 with self.subTest(case=case):
                     self.check_case(ext, top, case)
 
@@ -97,6 +100,15 @@ class TestDenseDirectP(unittest.TestCase):
             k[seq // 2 :] = 0.5
             v.fill_(1)
             v[seq // 2 :] = -1
+        elif case in ("quarter_scales", "rotated_quarter_scales"):
+            # Opposite query signs select different 32-key quarters of each
+            # tile. Rotate both K and V to exercise all four scale-byte positions.
+            q.fill_(1.5)
+            q[seq // 2 :] = -1.5
+            offset = int(case == "rotated_quarter_scales")
+            for dest, values in ((k, [-3, 1, 3, -1]), (v, [1, -2, 4, -0.5])):
+                quarters = dest.new_tensor(values).roll(offset)
+                dest.view(-1, 4, 32).copy_(quarters.view(1, 4, 1))
         elif case in ("stage_rescale", "lane_rescale"):
             # Alternate signs between stages or between adjacent lanes. On
             # each new extremum only the rows of one sign rescale prior V.

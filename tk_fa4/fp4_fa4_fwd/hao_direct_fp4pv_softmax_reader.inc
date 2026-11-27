@@ -3999,6 +3999,7 @@
                 !C::HAO_DIRECT_ROWMAX_PACK_CEILING && !C::HAO_DIRECT_FAKE_DENOM_CEILING &&
                 !C::HAO_DIRECT_MX_SKIP_ZERO_SCALE_MASK && !C::HAO_DIRECT_MX_DUAL_LSE_DENOM &&
                 !C::HAO_DIRECT_MX_LOG_LUT && !C::HAO_DIRECT_MX_DIRECT_LOG_CODE;
+            constexpr bool GroupStores = DeferredDenseMass && C::HAO_DIRECT_DENSE_GROUP_P_STORES;
             hao_direct_dense_denom_quarter denom[4];
             auto pack_quarter = [&]<int Quarter>(score_quarter_regs &values, float group_max) {
                 constexpr bool Affine = (OnlineAffineMask & (1u << Quarter)) != 0;
@@ -4109,6 +4110,10 @@
             upstream_load_score_quarter_x32<3, C>(
                 scratch, score_row_base, n, query_tile);
             tile_sum += pack_quarter.template operator()<3>(scratch, quarter_max3);
+            if constexpr (GroupStores && !C::HAO_DIRECT_GLOBAL_ANCHOR) {
+                // Q2 and Q3 are ready while the reader still has to encode Q1.
+                hao_direct_store_dense_p_half<1>(p_owned, reader_warp, denom);
+            }
             if constexpr (
                 C::HAO_DIRECT_MX_EARLY_DIRECT_SCALE) {
                 hao_direct_store_mxfp4_p_scale_half_direct<1>(
@@ -4123,13 +4128,30 @@
                     pack_quarter.template operator()<1>(scratch, quarter_max1);
             }
 
-            fp4pv_publish_cta_shared_only();
-            tensor_before_thread_sync();
-            if (hao_direct_publication_leader<C>()) {
-                if constexpr (!C::HAO_DIRECT_EARLY_P) {
-                    hao_direct_arrive_rank0<C>(p_first_o_rescaled[Stage]);
-                }
-                if constexpr (!C::HAO_DIRECT_DENSE_COMBINED_P) {
+            if constexpr (GroupStores && C::HAO_DIRECT_GLOBAL_ANCHOR) {
+                // The anchored schedule issues one TMEM store for all 128 probabilities.
+                hao_direct_store_dense_p_row(p_owned, denom);
+            } else if constexpr (GroupStores) {
+                hao_direct_store_dense_p_half<0>(p_owned, reader_warp, denom);
+                // Lay out Q0, Q1, Q2, Q3 in ascending byte order in the scale word.
+                const uint32_t lo = __byte_perm(denom[0].scale_code, denom[1].scale_code, 0x4440);
+                const uint32_t hi = __byte_perm(denom[2].scale_code, denom[3].scale_code, 0x4440);
+                fp4pv_store_mxfp4_scale_word_swizzled(
+                    p_scale_owned, warpgroup::laneid(), __byte_perm(lo, hi, 0x5410));
+            }
+            if constexpr (C::HAO_DIRECT_DENSE_COMBINED_P) {
+                // The packed payload lives in TMEM and the scales live in shared
+                // memory. Publish both views before this lane releases the issuer.
+                fp4pv_publish_shared_backing_proxy_only();
+                tensor_before_thread_sync();
+                arrive(p_first_o_rescaled[Stage]);
+            } else {
+                fp4pv_publish_cta_shared_only();
+                tensor_before_thread_sync();
+                if (hao_direct_publication_leader<C>()) {
+                    if constexpr (!C::HAO_DIRECT_EARLY_P) {
+                        hao_direct_arrive_rank0<C>(p_first_o_rescaled[Stage]);
+                    }
                     hao_direct_arrive_rank0<C>(p_tail[Stage]);
                 }
             }
