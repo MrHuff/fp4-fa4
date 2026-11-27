@@ -2202,6 +2202,17 @@ struct config_fp4pv_hao_direct
             ? (HAO_DIRECT_TWO_RESIDENT_D128 ? 2 * NUM_SM : NUM_SM)
             : TK_HAO_DIRECT_PHYSICAL_GRID_CAP;
     static constexpr int TASK_ORDER = TK_HAO_DIRECT_TASK_ORDER;
+    // The generic dense reader publishes both halves after its last P store.
+    // The issuer consumes both halves before QK reuses that stage's score tile.
+    static constexpr bool HAO_DIRECT_DENSE_COMBINED_P =
+        HAO_DIRECT_DENSE_ONLINE_MX && HAO_DIRECT_SM103_LDRED &&
+        QUERY_STAGES == 2 && Dvo == 128 && !HAO_DIRECT_SM103_GROUP2 &&
+        !HAO_DIRECT_DOUBLE_SCORE_SINGLE_QUERY && !HAO_DIRECT_TWO_RESIDENT_D128 &&
+        !HAO_DIRECT_SPARSE_PV && !HAO_DIRECT_EARLY_P &&
+        !HAO_DIRECT_MX_DUAL_ISSUER && !HAO_DIRECT_DENOM_CORR_WG &&
+        !HAO_DIRECT_FIXED_P_CEILING && !HAO_DIRECT_SCORE_PACK_CEILING &&
+        !HAO_DIRECT_ROWMAX_PACK_CEILING && !HAO_DIRECT_MX_LOCAL_NATIVE_DEFERRED_SCALE &&
+        !HAO_DIRECT_MX_SCAN_FUSED_P && !HAO_DIRECT_MX_DEFER_JOB_STATS_WAIT;
 };
 
 using hao_direct_config = config_fp4pv_hao_direct;

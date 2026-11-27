@@ -154,7 +154,6 @@ __device__ __forceinline__ void hao_direct_fp4pv_wait(
     semaphore &sem,
     int phase
 ) {
-#if TK_HAO_DIRECT_WAIT_HINT == 10000000
     const uint32_t mbar_ptr = static_cast<uint32_t>(
         __cvta_generic_to_shared(&sem));
     asm volatile(
@@ -162,16 +161,17 @@ __device__ __forceinline__ void hao_direct_fp4pv_wait(
         ".reg .pred P1;\n"
         "HAO_DIRECT_FP4PV_WAIT:\n"
         "mbarrier.try_wait.parity.shared::cta.b64 "
+#if TK_HAO_DIRECT_WAIT_HINT == 10000000
         "P1, [%0], %1, 10000000;\n"
+#else
+        "P1, [%0], %1;\n"
+#endif
         "@P1 bra.uni HAO_DIRECT_FP4PV_WAIT_DONE;\n"
         "bra.uni HAO_DIRECT_FP4PV_WAIT;\n"
         "HAO_DIRECT_FP4PV_WAIT_DONE:\n"
         "}\n"
         :: "r"(mbar_ptr), "r"(phase)
         : "memory");
-#else
-    wait(sem, phase);
-#endif
 }
 
 template <typename C>
@@ -3018,12 +3018,11 @@ __device__ __forceinline__ void hao_direct_issue_pv_mxfp4_n128(
         detail::tcgen05::commit<1>(p_first_reusable);
     }
 
-    hao_direct_fp4pv_wait(p_tail, p_phase);
-    // The softmax reader publishes both the packed P payload and its E8M0
-    // scale with tcgen05.st before arriving on p_tail.  The mbarrier wait
-    // orders the participating threads, while the tensor after-fence makes
-    // those remote TMEM stores visible to the consuming MMA.
-    tensor_after_thread_sync();
+    if constexpr (!C::HAO_DIRECT_DENSE_COMBINED_P) {
+        // The split publisher releases the second half and its scale on p_tail.
+        hao_direct_fp4pv_wait(p_tail, p_phase);
+        tensor_after_thread_sync();
+    }
 
     if constexpr (
         C::HAO_DIRECT_MX_EARLY_P &&
@@ -3813,6 +3812,7 @@ hao_direct_decode_qsum_weight_bytes(
         : "r"(packed_word));
 }
 
+template <int Accumulator = 0>
 __device__ __forceinline__ int
 hao_direct_qsum_x2_packed_bytes(const uint32_t (&words)[4]) {
     uint32_t w0_lo, w0_hi;
@@ -3832,9 +3832,9 @@ hao_direct_qsum_x2_packed_bytes(const uint32_t (&words)[4]) {
     const uint32_t packed_sum = partial0 + partial1 + partial2;
     int qsum_x2;
     asm(
-        "dp4a.s32.s32 %0, %1, 0x01010101, 0;"
+        "dp4a.s32.s32 %0, %1, 0x01010101, %2;"
         : "=r"(qsum_x2)
-        : "r"(packed_sum));
+        : "r"(packed_sum), "n"(Accumulator));
     return qsum_x2;
 }
 
@@ -6582,6 +6582,55 @@ hao_direct_accumulate_mxfp4_scaled_mass_log_domain(
     scaled_mass = __fmaf_rn(mass, term_scale, scaled_mass);
 }
 
+struct hao_direct_dense_denom_quarter {
+    uint32_t words[4];
+    float scale;
+
+    __device__ __forceinline__ float mass() {
+        // Keep the register-only reduction behind the tensor-core handoff.
+        asm volatile("" : "+r"(words[0]), "+r"(words[1]),
+                         "+r"(words[2]), "+r"(words[3]) :: "memory");
+        // DP4A adds at most 32 * 12 to the integer bits of 2^23, where
+        // one ULP is one. The FMA cancels the exact power-of-two-scaled
+        // offset before rounding, giving RN(weight_x2 * (1/12)).
+        constexpr float normalizer = 1.0f / 12.0f;
+        const int encoded = hao_direct_qsum_x2_packed_bytes<0x4b000000>(words);
+        const float normalized = __fmaf_rn(
+            __int_as_float(encoded), normalizer, -(0x1p23f * normalizer));
+        return __fmul_rn(scale, normalized);
+    }
+};
+
+struct hao_direct_dense_mx_scale {
+    int stored;
+    float exponent;
+    bool valid;
+};
+
+template <typename C>
+__device__ __forceinline__ hao_direct_dense_mx_scale
+hao_direct_select_dense_mx_scale(float group_max) {
+    constexpr int Shift = C::HAO_DIRECT_MX_STORED_SCALE_SHIFT_LOG2;
+    static_assert(Shift > 0 && Shift <= 120);
+    static_assert(C::HAO_DIRECT_MX_SCALE_SELECT == 1);
+    static_assert(C::HAO_DIRECT_MX_P_EFFECTIVE_MAX == 6);
+    constexpr float floor_shift = 1.0f - 0.5849625007211562f;
+    const float shifted = group_max + floor_shift;
+    // The published selector floors to s32, adds 127 with signed wrap,
+    // then clips the stored and working codes. Saturating to s8 preserves
+    // the valid boundary (-126) and largest exponent (+127) in one step.
+    int exponent;
+    asm("cvt.rmi.sat.s8.f32 %0, %1;" : "=r"(exponent) : "f"(shifted));
+    // A saturated positive s32 would wrap on adding 127. Both conversion
+    // widths map NaN to zero, which yields the normal exponent-zero code.
+    if (shifted >= 0x1p31f) {
+        exponent = -127;
+    }
+    const bool valid = exponent >= -126;
+    const int working_exponent = max(exponent, Shift + 1 - 127);
+    return {working_exponent + (127 - Shift), float(working_exponent), valid};
+}
+
 template <
     int Quarter,
     typename C,
@@ -6594,7 +6643,8 @@ template <
     bool ProgressiveQ3Reuse = false,
     bool DeferDenomFinalize = false,
     typename P,
-    typename PScale>
+    typename PScale,
+    typename PackedOutput = uint32_t *>
 __device__ __forceinline__ float
 hao_direct_transform_pack_mxfp4_quarter_log2(
     P &p,
@@ -6604,7 +6654,7 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
     float row_max,
     float scale_log2,
     float raw_group_max,
-    uint32_t *packed_words_out = nullptr,
+    PackedOutput packed_output = nullptr,
     float prepared_quant_bias_base = 0.0f,
     float prepared_affine_scale = 0.0f,
     uint8_t *stored_e8m0_out = nullptr,
@@ -6679,8 +6729,17 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
     constexpr bool reuse_pair_scale =
         (C::HAO_DIRECT_MX_PAIR_SCALE_REUSE &
          (1 << (Quarter >> 1))) != 0;
-    uint8_t e8m0;
-    if constexpr (reuse_pair_scale && (Quarter & 1)) {
+    constexpr bool DeferredDenseMass =
+        std::is_same_v<PackedOutput, hao_direct_dense_denom_quarter *>;
+    static_assert(!DeferredDenseMass ||
+                  (!reuse_pair_scale && !CapturePackedWords && !PreparedAnchorAffine &&
+                   !CaptureScaleByte && !InterleaveExactMax && !RebaseInterleavedScale &&
+                   !ProgressiveQ3Reuse && !DeferDenomFinalize));
+    hao_direct_dense_mx_scale dense_scale{};
+    uint8_t e8m0 = 0;
+    if constexpr (DeferredDenseMass) {
+        dense_scale = hao_direct_select_dense_mx_scale<C>(group_max);
+    } else if constexpr (reuse_pair_scale && (Quarter & 1)) {
         if (reuse_pair_scale_runtime) {
             e8m0 = *pair_e8m0_io;
             if constexpr (
@@ -6747,7 +6806,8 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
             ? prepared_quant_bias_base
             : -row_max * scale_log2 + LOG2_FP4_MAX;
     const float quant_bias_scalar =
-        quant_bias_base - static_cast<float>(scale_exponent);
+        quant_bias_base - (DeferredDenseMass ? dense_scale.exponent
+                                             : static_cast<float>(scale_exponent));
     const float2 quant_bias = {
         quant_bias_scalar, quant_bias_scalar};
 
@@ -7955,7 +8015,7 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
             }
         } else {
             const uint32_t valid_mask =
-                0u - static_cast<uint32_t>(e8m0 != 0);
+                0u - static_cast<uint32_t>(DeferredDenseMass ? dense_scale.valid : e8m0 != 0);
             words[0] &= valid_mask;
             words[1] &= valid_mask;
             words[2] &= valid_mask;
@@ -7973,6 +8033,8 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
                 if constexpr (LOCAL_DENOM_PIPELINE != 0) {
                     quantized_sum_x2 =
                         local_qsum_scalar0 + local_qsum_scalar1;
+                } else if constexpr (DeferredDenseMass) {
+                    quantized_sum_x2 = 0;
                 } else {
                     quantized_sum_x2 =
                         hao_direct_qsum_x2_packed_bytes(words);
@@ -8189,8 +8251,10 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
 
     const int row =
         reader_warp * 32 + warp::laneid();
-    uint8_t stored_e8m0 = e8m0;
-    if constexpr (C::HAO_DIRECT_MX_STORED_SCALE_SHIFT_LOG2 != 0) {
+    std::conditional_t<DeferredDenseMass, int, uint8_t> stored_e8m0 = e8m0;
+    if constexpr (DeferredDenseMass) {
+        stored_e8m0 = dense_scale.stored;
+    } else if constexpr (C::HAO_DIRECT_MX_STORED_SCALE_SHIFT_LOG2 != 0) {
         constexpr int SHIFT =
             C::HAO_DIRECT_MX_STORED_SCALE_SHIFT_LOG2;
         stored_e8m0 = e8m0 > SHIFT
@@ -8209,7 +8273,7 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
     if constexpr (CapturePackedWords) {
         #pragma unroll
         for (int word = 0; word < 4; ++word) {
-            packed_words_out[word] = words[word];
+            packed_output[word] = words[word];
         }
     }
     hao_direct_store_p_nvfp4_quarter_tmem<Quarter>(
@@ -8221,6 +8285,14 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
         words[3]);
     const float group_scale =
         __uint_as_float(static_cast<uint32_t>(stored_e8m0) << 23);
+    if constexpr (DeferredDenseMass) {
+        #pragma unroll
+        for (int word = 0; word < 4; ++word) {
+            packed_output->words[word] = words[word];
+        }
+        packed_output->scale = group_scale;
+        return 0.0f;
+    }
     if constexpr (C::HAO_DIRECT_MX_DUAL_LSE_DENOM) {
         // The output keeps using the represented E2M1 payload sum below.
         // Saved LSE instead accumulates the positive pre-quantization
@@ -9177,6 +9249,8 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
 #else
     __shared__ semaphore output_full[2];
 #endif
+    // One reader warpgroup and the correction warpgroup meet here per key tile.
+    constexpr int DenseFactorBarrierBase = 14;
     __shared__ semaphore softmax_corr_full[2];
     __shared__ semaphore softmax_corr_empty[2];
     __shared__ semaphore nv_denom_loaded[2];
@@ -9213,14 +9287,18 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
         for (int stage = 0; stage < 2; ++stage) {
             init_semaphore(q_full[stage], 0, 1);
             init_semaphore(q_empty[stage], 0, 1);
+            // Four readers publish P. During ordinary guarded tiles, every
+            // correction lane also releases its read of the factor slot.
+            constexpr int p_arrivals = C::HAO_DIRECT_DENSE_COMBINED_P
+                ? 4 + C::Mb
+                : (C::HAO_DIRECT_MX_SHIFTLESS_CORR_BYPASS ? 4 : 8) *
+                    (C::HAO_DIRECT_SM103_GROUP2 ? 2 : 1);
             init_semaphore(
                 p_first_o_rescaled[stage],
                 0,
                 C::HAO_DIRECT_SM103_GROUP2 &&
                         g.group2_trap_stage == -41
-                    ? (stage == 0 ? 4 : 2)
-                    : (C::HAO_DIRECT_MX_SHIFTLESS_CORR_BYPASS ? 4 : 8) *
-                          (C::HAO_DIRECT_SM103_GROUP2 ? 2 : 1));
+                    ? (stage == 0 ? 4 : 2) : p_arrivals);
             init_semaphore(
                 p_tail[stage],
                 0,
@@ -12047,13 +12125,23 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
         int nv_denom_consumer_phase = 0;
         int q1_scale_score_phase = 0;
 
+        // On job boundaries there is no factor read to release. Each elected
+        // warp leader supplies the output-ready credit for its 32 rows.
+        auto release_initial_output = [&](int stage) {
+            if constexpr (C::HAO_DIRECT_DENSE_COMBINED_P) {
+                arrive(p_first_o_rescaled[stage], WARP_THREADS);
+            } else {
+                hao_direct_arrive_rank0<C>(p_first_o_rescaled[stage]);
+            }
+        };
+
         // The first PV overwrites empty output accumulators.  These arrivals
         // provide the output-ready half of the first combined P/O barrier.
         if constexpr (
             !C::HAO_DIRECT_MX_SHIFTLESS_CORR_BYPASS) {
             if (warp::elect_leader()) {
-                hao_direct_arrive_rank0<C>(p_first_o_rescaled[0]);
-                hao_direct_arrive_rank0<C>(p_first_o_rescaled[1]);
+                release_initial_output(0);
+                release_initial_output(1);
             }
         }
         if constexpr (C::HAO_DIRECT_MX_DUAL_Q3_CORR_WG) {
@@ -12928,29 +13016,34 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
 
             if constexpr (
                 !C::HAO_DIRECT_MX_SHIFTLESS_CORR_BYPASS) {
-                hao_direct_fp4pv_wait(
-                    softmax_corr_full[0],
-                    softmax_consumer_phase);
+                int factor_phase = softmax_consumer_phase;
+                auto wait_for_factor = [&](int stage) {
+                    if constexpr (C::HAO_DIRECT_DENSE_COMBINED_P) {
+                        asm volatile(
+                            "barrier.cta.sync %0, %1;"
+                            :: "r"(DenseFactorBarrierBase + stage), "n"(2 * C::Mb)
+                            : "memory");
+                    } else {
+                        hao_direct_fp4pv_wait(softmax_corr_full[stage], factor_phase);
+                    }
+                };
+                wait_for_factor(0);
                 if (C::HAO_DIRECT_DENSE_ONLINE_MX || warp::elect_leader()) {
                     arrive(softmax_corr_empty[0]);
                 }
-                hao_direct_fp4pv_wait(
-                    softmax_corr_full[1],
-                    softmax_consumer_phase);
+                wait_for_factor(1);
                 // The first PV overwrites O. Both stages can release their
                 // first correction slots as soon as their notifications arrive.
                 if constexpr (C::HAO_DIRECT_DENSE_ONLINE_MX) {
                     arrive(softmax_corr_empty[1]);
                 }
-                softmax_consumer_phase ^= 1;
+                factor_phase ^= 1;
 
                 #pragma unroll 1
                 for (int n = 0; n + 1 < key_tiles; ++n) {
                     #pragma unroll
                     for (int stage = 0; stage < 2; ++stage) {
-                        hao_direct_fp4pv_wait(
-                            softmax_corr_full[stage],
-                            softmax_consumer_phase);
+                        wait_for_factor(stage);
                         const int row =
                             row_group * 32 + warp::laneid();
                         const float correction = stats_load(
@@ -12959,6 +13052,12 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                             __any_sync(
                                 0xffffffffu,
                                 correction < 1.0f);
+                        if constexpr (C::HAO_DIRECT_DENSE_COMBINED_P) {
+                            // The reader next publishes final row statistics.
+                            if (n + 2 == key_tiles) {
+                                arrive(softmax_corr_empty[stage]);
+                            }
+                        }
                         if (should_rescale) {
                             tensor_after_thread_sync();
                             if (stage == 0) {
@@ -12973,20 +13072,27 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                                     correction);
                             }
                         }
-                        if (warp::elect_leader()) {
-                            hao_direct_arrive_rank0<C>(
-                                p_first_o_rescaled[stage]);
-                            if constexpr (!C::HAO_DIRECT_DENSE_ONLINE_MX) {
-                                arrive(softmax_corr_empty[1 - stage]);
+                        if constexpr (C::HAO_DIRECT_DENSE_COMBINED_P) {
+                            arrive(p_first_o_rescaled[stage]);
+                        } else {
+                            if (warp::elect_leader()) {
+                                hao_direct_arrive_rank0<C>(
+                                    p_first_o_rescaled[stage]);
+                                if constexpr (!C::HAO_DIRECT_DENSE_ONLINE_MX) {
+                                    arrive(softmax_corr_empty[1 - stage]);
+                                }
+                            }
+                            if constexpr (C::HAO_DIRECT_DENSE_ONLINE_MX) {
+                                arrive(softmax_corr_empty[stage]);
                             }
                         }
-                        if constexpr (C::HAO_DIRECT_DENSE_ONLINE_MX) {
-                            arrive(softmax_corr_empty[stage]);
-                        }
                     }
-                    softmax_consumer_phase ^= 1;
+                    factor_phase ^= 1;
                 }
 
+                if constexpr (!C::HAO_DIRECT_DENSE_COMBINED_P) {
+                    softmax_consumer_phase = factor_phase;
+                }
                 if constexpr (!C::HAO_DIRECT_DENSE_ONLINE_MX) {
                     if (warp::elect_leader()) {
                         arrive(softmax_corr_empty[1]);
@@ -13098,7 +13204,7 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                         C::HAO_DIRECT_MX_SHIFTLESS_CORR_BYPASS) {
                         hao_direct_arrive_rank0<C>(output_empty[stage]);
                     } else {
-                        hao_direct_arrive_rank0<C>(p_first_o_rescaled[stage]);
+                        release_initial_output(stage);
                     }
                 }
                 hao_direct_n96_lifecycle_stamp<C>(

@@ -71,7 +71,7 @@ class TestDenseDirectP(unittest.TestCase):
         self.assertGreaterEqual(top["seqlen"], 256)
         self.assertEqual(top["debug_lse_stat"], 0)
         with patch.dict(os.environ, {"TK_FA4_FP4PV_FWD_CONFIG": top["route"]}):
-            for case in ("positive", "negative", "late_maximum", "ordinary", "stage_rescale"):
+            for case in ("positive", "negative", "late_maximum", "ordinary", "stage_rescale", "lane_rescale"):
                 with self.subTest(case=case):
                     self.check_case(ext, top, case)
 
@@ -97,10 +97,10 @@ class TestDenseDirectP(unittest.TestCase):
             k[seq // 2 :] = 0.5
             v.fill_(1)
             v[seq // 2 :] = -1
-        elif case == "stage_rescale":
-            # The two 128-row stages see successive maxima in different key
-            # tiles. Each pair of correction loads also sees distinct V stripes.
-            query_group = 128
+        elif case in ("stage_rescale", "lane_rescale"):
+            # Alternate signs between stages or between adjacent lanes. On
+            # each new extremum only the rows of one sign rescale prior V.
+            query_group = 128 if case == "stage_rescale" else 1
             q.fill_(1)
             q.view(-1, 2, query_group)[:, 1] = -1
             k.zero_()
@@ -129,7 +129,7 @@ class TestDenseDirectP(unittest.TestCase):
             0x38, device="cuda", dtype=torch.uint8,
         )
         v_bshd = v.view(1, seq, 1, 1).expand(batch, seq, heads, dim)
-        if case == "stage_rescale":
+        if case in ("stage_rescale", "lane_rescale"):
             stripes = v.new_tensor([1, -2, 4, -0.5, -1, 2, -4, 0.5]).repeat_interleave(16)
             v_bshd = v_bshd * stripes
             expected_o = expected_o[:, None] * stripes

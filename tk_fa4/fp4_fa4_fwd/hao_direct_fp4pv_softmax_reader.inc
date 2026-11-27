@@ -3975,20 +3975,45 @@
                 correction_owned,
                 warpgroup::laneid(),
                 correction);
-            hao_direct_publish_row_stats<C>(softmax_corr_full[Stage]);
+            if constexpr (C::HAO_DIRECT_DENSE_COMBINED_P) {
+                // Publish all 128 row factors. Each reader can start packing
+                // as soon as it arrives. The correction lanes wait for all rows.
+                asm volatile(
+                    "barrier.cta.arrive %0, %1;"
+                    :: "n"(DenseFactorBarrierBase + Stage), "n"(2 * C::Mb)
+                    : "memory");
+            } else {
+                hao_direct_publish_row_stats<C>(softmax_corr_full[Stage]);
+            }
 
             constexpr uint32_t OnlineAffineMask =
                 C::HAO_DIRECT_DENSE_ONLINE_MX ? StageAffineMask : 0;
+            constexpr bool DeferredDenseMass = FusedDenseScan &&
+                C::HAO_DIRECT_MX_LOG2_QUANT && C::HAO_DIRECT_MX_QUANTIZED_DENOM &&
+                C::HAO_DIRECT_MX_SCALE_SELECT == 1 && C::HAO_DIRECT_MX_P_EFFECTIVE_MAX == 6 &&
+                C::HAO_DIRECT_MX_STORED_SCALE_SHIFT_LOG2 > 0 &&
+                C::HAO_DIRECT_MX_FIXED_ANCHOR_LOG2 == 0 && C::HAO_DIRECT_MX_PAIR_SCALE_REUSE == 0 &&
+                C::HAO_DIRECT_MX_DENOM_DECODE_MODE == 1 && C::HAO_DIRECT_MX_DENOM_WORDS == 4 &&
+                C::HAO_DIRECT_MX_LOCAL_DENOM_PIPELINE == 0 && !C::HAO_DIRECT_DENOM_CORR_WG &&
+                !C::HAO_DIRECT_EARLY_P && !C::HAO_DIRECT_MX_DENOM_EARLY_SMEM &&
+                !C::HAO_DIRECT_ROWMAX_PACK_CEILING && !C::HAO_DIRECT_FAKE_DENOM_CEILING &&
+                !C::HAO_DIRECT_MX_SKIP_ZERO_SCALE_MASK && !C::HAO_DIRECT_MX_DUAL_LSE_DENOM &&
+                !C::HAO_DIRECT_MX_LOG_LUT && !C::HAO_DIRECT_MX_DIRECT_LOG_CODE;
+            hao_direct_dense_denom_quarter denom[4];
+            auto pack_quarter = [&]<int Quarter>(score_quarter_regs &values, float group_max) {
+                constexpr bool Affine = (OnlineAffineMask & (1u << Quarter)) != 0;
+                if constexpr (DeferredDenseMass) {
+                    return hao_direct_transform_pack_mxfp4_quarter_log2<Quarter, C, Affine>(
+                        p_owned, p_scale_owned, reader_warp, values, row_max, scale_log2,
+                        group_max, &denom[Quarter]);
+                } else {
+                    return hao_direct_transform_pack_fp4_quarter<Quarter, C, Affine>(
+                        p_owned, p_scale_owned, reader_warp, values, row_max, scale_log2,
+                        group_max);
+                }
+            };
             float tile_sum =
-                hao_direct_transform_pack_fp4_quarter<
-                    2, C, (OnlineAffineMask & 0x4u) != 0>(
-                    p_owned,
-                    p_scale_owned,
-                    reader_warp,
-                    scratch,
-                    row_max,
-                    scale_log2,
-                    quarter_max2);
+                pack_quarter.template operator()<2>(scratch, quarter_max2);
             uint32_t early_denom_words[4];
             if constexpr (!RetainQ0) {
                 upstream_load_score_quarter_x32<0, C>(
@@ -4017,15 +4042,7 @@
                         early_denom_words);
                 } else {
                     tile_sum +=
-                        hao_direct_transform_pack_fp4_quarter<
-                            0, C, (OnlineAffineMask & 0x1u) != 0>(
-                            p_owned,
-                            p_scale_owned,
-                            reader_warp,
-                            retained_q0,
-                            row_max,
-                            scale_log2,
-                            quarter_max0);
+                        pack_quarter.template operator()<0>(retained_q0, quarter_max0);
                 }
             } else {
                 if constexpr (C::HAO_DIRECT_MX_DENOM_EARLY_SMEM) {
@@ -4046,15 +4063,7 @@
                         early_denom_words);
                 } else {
                     tile_sum +=
-                        hao_direct_transform_pack_fp4_quarter<
-                            0, C, (OnlineAffineMask & 0x1u) != 0>(
-                            p_owned,
-                            p_scale_owned,
-                            reader_warp,
-                            scratch,
-                            row_max,
-                            scale_log2,
-                            quarter_max0);
+                        pack_quarter.template operator()<0>(scratch, quarter_max0);
                 }
             }
             if constexpr (C::HAO_DIRECT_EARLY_P) {
@@ -4078,15 +4087,7 @@
                         early_denom_words);
                 } else {
                     tile_sum +=
-                        hao_direct_transform_pack_fp4_quarter<
-                            1, C, (OnlineAffineMask & 0x2u) != 0>(
-                            p_owned,
-                            p_scale_owned,
-                            reader_warp,
-                            scratch,
-                            row_max,
-                            scale_log2,
-                            quarter_max1);
+                        pack_quarter.template operator()<1>(scratch, quarter_max1);
                 }
                 if constexpr (
                     C::HAO_DIRECT_MX_EARLY_DIRECT_SCALE) {
@@ -4107,15 +4108,7 @@
 
             upstream_load_score_quarter_x32<3, C>(
                 scratch, score_row_base, n, query_tile);
-            tile_sum += hao_direct_transform_pack_fp4_quarter<
-                3, C, (OnlineAffineMask & 0x8u) != 0>(
-                p_owned,
-                p_scale_owned,
-                reader_warp,
-                scratch,
-                row_max,
-                scale_log2,
-                quarter_max3);
+            tile_sum += pack_quarter.template operator()<3>(scratch, quarter_max3);
             if constexpr (
                 C::HAO_DIRECT_MX_EARLY_DIRECT_SCALE) {
                 hao_direct_store_mxfp4_p_scale_half_direct<1>(
@@ -4127,15 +4120,7 @@
                 upstream_load_score_quarter_x32<1, C>(
                     scratch, score_row_base, n, query_tile);
                 tile_sum +=
-                    hao_direct_transform_pack_fp4_quarter<
-                        1, C, (OnlineAffineMask & 0x2u) != 0>(
-                        p_owned,
-                        p_scale_owned,
-                        reader_warp,
-                        scratch,
-                        row_max,
-                        scale_log2,
-                        quarter_max1);
+                    pack_quarter.template operator()<1>(scratch, quarter_max1);
             }
 
             fp4pv_publish_cta_shared_only();
@@ -4144,13 +4129,25 @@
                 if constexpr (!C::HAO_DIRECT_EARLY_P) {
                     hao_direct_arrive_rank0<C>(p_first_o_rescaled[Stage]);
                 }
-                hao_direct_arrive_rank0<C>(p_tail[Stage]);
+                if constexpr (!C::HAO_DIRECT_DENSE_COMBINED_P) {
+                    hao_direct_arrive_rank0<C>(p_tail[Stage]);
+                }
             }
 
-            hao_direct_fp4pv_wait(
-                softmax_corr_empty[Stage],
-                corr_producer_phase);
-            corr_producer_phase ^= 1;
+            if constexpr (DeferredDenseMass) {
+                // Preserve the original Q2, Q0, Q3, Q1 reduction order.
+                tile_sum = ((denom[2].mass() + denom[0].mass()) +
+                            denom[3].mass()) + denom[1].mass();
+            }
+
+            // Interior factor reads precede each lane's P/O arrival. The
+            // issuer waits there before PV and the next same-stage QK, whose
+            // score_full the reader must acquire before writing the next factor.
+            if (!C::HAO_DIRECT_DENSE_COMBINED_P || n == 0 || n + 1 == key_tiles) {
+                hao_direct_fp4pv_wait(
+                    softmax_corr_empty[Stage], corr_producer_phase);
+                corr_producer_phase ^= 1;
+            }
             row_sum = row_sum * correction + tile_sum;
             score_phase ^= 1;
         }
