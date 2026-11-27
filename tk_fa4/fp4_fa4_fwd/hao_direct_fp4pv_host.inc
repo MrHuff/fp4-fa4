@@ -1115,14 +1115,13 @@ void dispatch_hao_direct_fp4pv_impl(
                 C::TMEM_COLUMNS,
                 DYNAMIC_SMEM};
         }
-        CUDACHECK(cudaFuncSetAttribute(
-            kernel_fp4pv_hao_direct_fp4pv<C>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            DYNAMIC_SMEM));
-        if constexpr (C::HAO_DIRECT_CHECK_DENSE_QK_SCALES) {
+        const auto set_dynamic_smem = [&](auto kernel) {
             CUDACHECK(cudaFuncSetAttribute(
-                kernel_fp4pv_hao_direct_fp4pv<C, true>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, DYNAMIC_SMEM));
+                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, DYNAMIC_SMEM));
+        };
+        set_dynamic_smem(kernel_fp4pv_hao_direct_fp4pv<C>);
+        if constexpr (C::HAO_DIRECT_CHECK_DENSE_QK_SCALES) {
+            set_dynamic_smem(kernel_fp4pv_hao_direct_fp4pv<C, true>);
         }
     };
 #if TK_HAO_DIRECT_FIXED_ROUTE_FASTPATH
