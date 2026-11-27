@@ -178,6 +178,17 @@ class TestDenseDirectP(unittest.TestCase):
         ]
         if top.get("mx_shared_p_lookahead"):
             cases.append("next_query_pair")
+        fast_affine = any(
+            math.isclose(top["mx_affine_a"], a, rel_tol=1e-6)
+            and math.isclose(top["mx_affine_b"], b, rel_tol=1e-6)
+            for a, b in ((1.5, 1.2), (1.6, 0.95))
+        )
+        if (
+            fast_affine and top.get("mx_overflow_guard") and top["mx_quantized_denom"]
+            and top["mx_scale_select"] == 1
+            and not (top["mx_global_anchor128"] or top["mx_global_anchor32"])
+        ):
+            cases.append("scale_rounding_boundary")
         with patch.dict(os.environ, {"TK_FA4_FP4PV_FWD_CONFIG": top["route"]}):
             for case in cases:
                 with self.subTest(case=case):
@@ -191,6 +202,7 @@ class TestDenseDirectP(unittest.TestCase):
         k = torch.full_like(q, 4)
         v = torch.full_like(q, 16)
         query_group = seq // 2
+        q_decode = 1.0
         if case == "negative":
             k.fill_(-4)
         elif case == "late_maximum":
@@ -201,6 +213,16 @@ class TestDenseDirectP(unittest.TestCase):
             k[-2] = 4
             v.fill_(1)
             v[-2] = -1
+            q_decode = 64.0
+        elif case == "scale_rounding_boundary":
+            # This FP32 decode puts the second quarter exactly at exponent -2
+            # after the multiply rounds. Fusing the later bias rounds it to -3.
+            q_decode = 0.09864001721143723
+            q.fill_(1)
+            k.zero_()
+            k.view(-1, 4, 32)[:, 1] = -1.5
+            v.zero_()
+            v.view(-1, 4, 32)[:, 1] = 1
         elif case == "ordinary":
             q.fill_(0.5)
             k.fill_(0)
@@ -238,8 +260,6 @@ class TestDenseDirectP(unittest.TestCase):
 
         # Two query values cover all rows and heads. Repeated channels make
         # q*k*sqrt(dim) the exact scaled dot product without an S-by-S allocation.
-        # Exercise scores beyond 9,000 binades through the per-head Q scale.
-        q_decode = 64.0 if case == "late_maximum" else 1.0
         scores = (
             q[[0, query_group]].float()[:, None] * q_decode
             * k.float()[None, :] * math.sqrt(dim)
@@ -276,6 +296,13 @@ class TestDenseDirectP(unittest.TestCase):
             p.k_fp4_bhsd, p.k_scale_prepared, p.k_global_scale,
             p.v_fp4_bhds, p.v_scale_prepared, out, lse, 0, True, True,
         )
+        if case == "scale_rounding_boundary":
+            # The four quarters contribute 6, 4 * 2^-2, 6, and 6. Only
+            # the second has a nonzero V. LSE restores the common P divisor.
+            self.assertTrue((out == out.new_tensor(1.0 / 19)).all().item())
+            quantized_lse = lse.new_tensor(math.log(seq * 19.0 / 24.0))
+            torch.testing.assert_close(lse, quantized_lse.expand_as(lse), rtol=0, atol=0.002)
+            return
         output_groups = out.unflatten(1, (-1, query_group))
         lse_groups = lse.unflatten(-1, (-1, query_group))
         for i in range(2):
