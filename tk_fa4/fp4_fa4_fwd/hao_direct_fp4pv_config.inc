@@ -2249,11 +2249,13 @@ struct config_fp4pv_hao_direct
         (SEQ_LEN >= 32768 || (SEQ_LEN >= 16384 && HEADS >= 8));
     static constexpr bool HAO_DIRECT_FINITE_P_SCALE = false;
     // Two ordinary dense score banks share their retired Q0 space with QK scales.
+    // Folded Q/K scales use columns 0 and 8. The per-16 layout also uses
+    // columns 4 and 12. Both fit inside Q0 once the reader retires it.
     // The lookahead reader retains Q0 and Q2, streams Q3 and Q1, and publishes
     // a complete P tile and scale word before the matching native MXFP4 PV.
     static constexpr bool HAO_DIRECT_SHARED_P_LOOKAHEAD =
         SEQ_LEN >= 4096 && HAO_DIRECT_DENSE_SCALE_FAMILY &&
-        HAO_DIRECT_SM103_LDRED && !HAO_DIRECT_GLOBAL_ANCHOR &&
+        HAO_DIRECT_SM103_LDRED &&
         !HAO_DIRECT_MX_Q3_CORR_WG && !HAO_DIRECT_MX_DUAL_Q3_CORR_WG &&
         !HAO_DIRECT_MX_DUAL_Q3_SMEM_WG && !HAO_DIRECT_MX_DUAL_Q3_TMEM_WG &&
         !HAO_DIRECT_MX_QK_SCALE_PRELOAD && !HAO_DIRECT_MX_QK_SCALE_OFFLOAD &&
@@ -2263,7 +2265,12 @@ struct config_fp4pv_hao_direct
         !HAO_DIRECT_MX_Q2_MAX_INTERLEAVE && !HAO_DIRECT_MX_Q3_MAX_INTERLEAVE &&
         !HAO_DIRECT_MX_HALF_PREFETCH_Q0 && !HAO_DIRECT_MX_HALF_PREFETCH_Q1 &&
         !HAO_DIRECT_MX_HALF_PREFETCH_Q3 && !HAO_DIRECT_MX_DELAYED_HALF_Q2 &&
-        HAO_DIRECT_NV_QK_FOLDED_K64_SCALES;
+        (HAO_DIRECT_NV_QK_FOLDED_K64_SCALES ||
+         (HAO_DIRECT_GLOBAL_ANCHOR && HAO_DIRECT_NV_QK_FOLDED_K64_SCALE_MASK == 0));
+    // The anchored TMEM path publishes four scale bytes with a whole P row.
+    // Shared P uses the same four quarter stores and scale word for both Q/K layouts.
+    static constexpr bool HAO_DIRECT_ANCHORED_TMEM_P =
+        HAO_DIRECT_GLOBAL_ANCHOR && !HAO_DIRECT_SHARED_P_LOOKAHEAD;
 
 };
 

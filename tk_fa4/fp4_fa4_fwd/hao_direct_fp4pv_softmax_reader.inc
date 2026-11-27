@@ -3872,7 +3872,7 @@
             float quarter_max3 =
                 base_types::constants<float>::neg_infty();
             constexpr bool RetainQ0 = C::HAO_DIRECT_MX_RETAIN_Q0 ||
-                (ExactDenseScan && !C::HAO_DIRECT_GLOBAL_ANCHOR);
+                (ExactDenseScan && !C::HAO_DIRECT_ANCHORED_TMEM_P);
             if constexpr (FusedDenseScan) {
                 if constexpr (!RetainQ0) {
                     quarter_max0 = upstream_load_score_quarter_x32_red<0, C>(
@@ -4143,7 +4143,7 @@
                 upstream_load_score_quarter_x32<3, C>(scratch, score_row_base, n, query_tile);
             }
             tile_sum += pack_quarter.template operator()<3>(scratch, quarter_max3);
-            if constexpr (GroupStores && !C::HAO_DIRECT_GLOBAL_ANCHOR) {
+            if constexpr (GroupStores && !C::HAO_DIRECT_ANCHORED_TMEM_P) {
                 // Q2 and Q3 are ready while the reader still has to encode Q1.
                 if constexpr (C::HAO_DIRECT_SHARED_P_LOOKAHEAD) {
                     fp4pv_store_quantized_scores_group_mxfp4(
@@ -4168,7 +4168,7 @@
                 }
             }
 
-            if constexpr (GroupStores && C::HAO_DIRECT_GLOBAL_ANCHOR) {
+            if constexpr (GroupStores && C::HAO_DIRECT_ANCHORED_TMEM_P) {
                 // The anchored schedule issues one TMEM store for all 128 probabilities.
                 hao_direct_store_dense_p_row(p_owned, denom);
             } else if constexpr (GroupStores) {
@@ -4201,7 +4201,8 @@
                 }
             }
 
-            if constexpr (FiniteScale && C::HAO_DIRECT_SHARED_P_LOOKAHEAD) {
+            if constexpr (FiniteScale && C::HAO_DIRECT_SHARED_P_LOOKAHEAD &&
+                          C::HAO_DIRECT_NV_QK_FOLDED_K64_SCALES) {
                 // This lane owns its row through the denominator reduction.
                 // The next key can overwrite it only after this lane acquires
                 // its PV completion. Keep Q1 in registers and shorten the

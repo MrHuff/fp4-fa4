@@ -8425,7 +8425,7 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
     } else if constexpr (C::HAO_DIRECT_MX_DIRECT_SCALE_SCRATCH) {
         hao_direct_store_mxfp4_scale_byte_linear(
             p_scale, row, Quarter, stored_e8m0);
-    } else if constexpr (!GroupStores || C::HAO_DIRECT_GLOBAL_ANCHOR) {
+    } else if constexpr (!GroupStores || C::HAO_DIRECT_ANCHORED_TMEM_P) {
         fp4pv_store_mxfp4_scale_byte_swizzled(
             p_scale, row, Quarter, stored_e8m0);
     }
