@@ -3888,34 +3888,40 @@ hao_direct_accumulate_qsum_x2_word(
         : "r"(packed_word));
 }
 
+static constexpr uint32_t HaoDirectQsumLowerWeights = 0x03020100u;
+
 __device__ __forceinline__ void
 hao_direct_decode_qsum_weight_bytes(
     uint32_t packed_word,
     uint32_t &weights_lo,
-    uint32_t &weights_hi
+    uint32_t &weights_hi,
+    uint32_t lower_weights = HaoDirectQsumLowerWeights
 ) {
     asm(
         "{\n\t"
-        ".reg .b32 selectors;\n\t"
-        "prmt.b32 %0, 0x03020100, 0x0c080604, %2;\n\t"
+        ".reg .b32 first, selectors;\n\t"
+        "prmt.b32 first, %3, 0x0c080604, %2;\n\t"
         "shr.u32 selectors, %2, 16;\n\t"
-        "prmt.b32 %1, 0x03020100, 0x0c080604, selectors;\n\t"
+        "prmt.b32 %1, %3, 0x0c080604, selectors;\n\t"
+        "mov.b32 %0, first;\n\t"
         "}\n"
         : "=r"(weights_lo), "=r"(weights_hi)
-        : "r"(packed_word));
+        : "r"(packed_word), "r"(lower_weights));
 }
 
 template <int Accumulator = 0>
 __device__ __forceinline__ int
-hao_direct_qsum_x2_packed_bytes(const uint32_t (&words)[4]) {
+hao_direct_qsum_x2_packed_bytes(
+    const uint32_t (&words)[4], uint32_t lower_weights = HaoDirectQsumLowerWeights
+) {
     uint32_t w0_lo, w0_hi;
     uint32_t w1_lo, w1_hi;
     uint32_t w2_lo, w2_hi;
     uint32_t w3_lo, w3_hi;
-    hao_direct_decode_qsum_weight_bytes(words[0], w0_lo, w0_hi);
-    hao_direct_decode_qsum_weight_bytes(words[1], w1_lo, w1_hi);
-    hao_direct_decode_qsum_weight_bytes(words[2], w2_lo, w2_hi);
-    hao_direct_decode_qsum_weight_bytes(words[3], w3_lo, w3_hi);
+    hao_direct_decode_qsum_weight_bytes(words[0], w0_lo, w0_hi, lower_weights);
+    hao_direct_decode_qsum_weight_bytes(words[1], w1_lo, w1_hi, lower_weights);
+    hao_direct_decode_qsum_weight_bytes(words[2], w2_lo, w2_hi, lower_weights);
+    hao_direct_decode_qsum_weight_bytes(words[3], w3_lo, w3_hi, lower_weights);
 
     // Each byte sums to at most 96, so ordinary integer addition cannot
     // carry between the four independent byte lanes.
@@ -6679,7 +6685,7 @@ struct hao_direct_dense_denom_quarter {
     uint32_t words[4];
     uint32_t scale_code;
 
-    __device__ __forceinline__ float mass() {
+    __device__ __forceinline__ float mass(uint32_t lower_weights) {
         // Keep the register-only reduction behind the tensor-core handoff.
         asm volatile("" : "+r"(words[0]), "+r"(words[1]),
                          "+r"(words[2]), "+r"(words[3]) :: "memory");
@@ -6687,7 +6693,7 @@ struct hao_direct_dense_denom_quarter {
         // one ULP is one. The FMA cancels the exact power-of-two-scaled
         // offset before rounding, giving RN(weight_x2 * (1/12)).
         constexpr float normalizer = 1.0f / 12.0f;
-        const int encoded = hao_direct_qsum_x2_packed_bytes<0x4b000000>(words);
+        const int encoded = hao_direct_qsum_x2_packed_bytes<0x4b000000>(words, lower_weights);
         const float normalized = __fmaf_rn(
             __int_as_float(encoded), normalizer, -(0x1p23f * normalizer));
         const float scale = __uint_as_float(scale_code << 23);

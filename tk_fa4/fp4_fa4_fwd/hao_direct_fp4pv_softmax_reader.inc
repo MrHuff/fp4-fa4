@@ -4198,9 +4198,15 @@
             }
 
             if constexpr (DeferredDenseMass) {
+                // Keep the lower PRMT lookup word in a general register for
+                // all four quarters. Lane zero supplies the unmodified table.
+                const uint32_t lower_weights = __shfl_sync(
+                    0xffffffffu, HaoDirectQsumLowerWeights + warp::laneid(), 0);
                 // Preserve the original Q2, Q0, Q3, Q1 reduction order.
-                tile_sum = ((denom[2].mass() + denom[0].mass()) +
-                            denom[3].mass()) + denom[1].mass();
+                tile_sum = ((denom[2].mass(lower_weights) +
+                             denom[0].mass(lower_weights)) +
+                             denom[3].mass(lower_weights)) +
+                             denom[1].mass(lower_weights);
             }
 
             // Interior factor reads precede each lane's P/O arrival. The
