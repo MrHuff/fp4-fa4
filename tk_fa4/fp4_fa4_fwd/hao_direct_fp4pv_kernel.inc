@@ -13623,7 +13623,10 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
     }
     // Warp 0 frees TMEM when its allocator goes out of scope. All correction
     // warps must finish reading the last job's output before that happens.
-    if constexpr (C::HAO_DIRECT_SM103_GROUP2 || C::HAO_DIRECT_DENSE_ONLINE_MX) {
+    constexpr bool dense_shiftless =
+        C::HAO_DIRECT_NONCAUSAL && C::Dqk == 128 && C::Dvo == 128 &&
+        C::HAO_DIRECT_NVFP4_QK && C::HAO_DIRECT_MXFP4_PV && C::HAO_DIRECT_MX_SHIFTLESS_SOFTMAX;
+    if constexpr (C::HAO_DIRECT_SM103_GROUP2 || C::HAO_DIRECT_DENSE_ONLINE_MX || dense_shiftless) {
         tensor_load_wait();
         tensor_store_wait();
         tensor_before_thread_sync();

@@ -58,10 +58,70 @@ def pack_qk(rows, batch, heads, dim):
     return payload.view(torch.float4_e2m1fn_x2)
 
 
+def uniform_native_inputs(top, packed_v, k_byte):
+    batch, seq, heads, kv_heads = (top[k] for k in ("batch", "seqlen", "heads", "kv_heads"))
+    tiles = seq // 128
+    scale_pages = 1 if top["nv_qk_compact_folded_scales"] else 2
+    fp4, scale_dtype = torch.float4_e2m1fn_x2, torch.float8_e4m3fn
+
+    def filled(shape, byte, dtype):
+        return torch.full(shape, byte, device="cuda", dtype=torch.uint8).view(dtype)
+
+    return (
+        filled((batch, heads, seq, 64), 0x22, fp4),
+        filled((batch, tiles, heads * scale_pages, 512), 0x38, scale_dtype),
+        torch.ones((batch, heads), dtype=torch.float32, device="cuda"),
+        filled((batch, kv_heads, seq, 64), k_byte, fp4),
+        filled((batch, 2 * tiles, kv_heads * scale_pages, 512), 0x38, scale_dtype),
+        torch.ones((batch, kv_heads), dtype=torch.float32, device="cuda"),
+        packed_v.expand(batch, kv_heads, 128, seq // 2).contiguous().view(fp4),
+        filled((batch, tiles, kv_heads, 512), 127, scale_dtype),
+    )
+
+
 @unittest.skipUnless(
     os.getenv("DIRECTP_EXTENSION"), "set DIRECTP_EXTENSION to run the GPU kernel"
 )
 class TestDenseDirectP(unittest.TestCase):
+    def test_terminal_output_preserves_constant_values(self):
+        path = Path(os.environ["DIRECTP_EXTENSION"])
+        ext = load(path, os.getenv("DIRECTP_MODULE", path.name.split(".")[0]))
+        top = ext.read_hao_direct_topology()
+        if not (
+            not top["causal"] and top["dqk"] == top["dvo"] == top["key_tile"] == 128
+            and top["qk_format"] == "nvfp4_e4m3_block16"
+            and top["pv_format"] == "mxfp4_e8m0_block32" and top["mx_quantized_denom"]
+        ):
+            self.skipTest("requires dense D128 NVFP4 QK and MXFP4 PV with a quantized denominator")
+
+        batch, seq, heads, kv_heads = (top[k] for k in ("batch", "seqlen", "heads", "kv_heads"))
+        # Every key has the same V in a given head and channel. Each output
+        # must recover that value, including the final tile before TMEM is freed.
+        channel = torch.arange(128, device="cuda")
+        head = torch.arange(kv_heads, device="cuda")[:, None]
+        index = (head + channel) % 7
+        nibble = torch.tensor([7, 15, 5, 13, 3, 11, 0], dtype=torch.uint8, device="cuda")[index]
+        packed_v = (nibble | (nibble << 4)).unsqueeze(-1)
+        inputs = uniform_native_inputs(top, packed_v, k_byte=0)
+        values = torch.tensor(
+            [1, -1, 0.5, -0.5, 0.25, -0.25, 0], dtype=torch.bfloat16, device="cuda"
+        )[index]
+        expected = values.repeat_interleave(heads // kv_heads, dim=0)
+        out = torch.empty((batch, seq, heads, 128), dtype=torch.bfloat16, device="cuda")
+        lse = torch.empty((batch, heads, 1, seq), dtype=torch.float32, device="cuda")
+        with patch.dict(os.environ, {"TK_FA4_FP4PV_FWD_CONFIG": top["route"]}):
+            for k_byte in (0, 0x22):
+                k = inputs[3].view(torch.uint8)
+                k.fill_(k_byte)
+                if k_byte:
+                    k[:, :, 32::64, :] = 0xAA
+                for save_lse in (True, False):
+                    out.fill_(17)
+                    lse.fill_(math.nan if save_lse else 97)
+                    ext.forward_hao_direct_fp4pv(*inputs, out, lse, 0, True, save_lse)
+                    self.assertTrue((out == expected).all().item())
+                    self.assertTrue((lse.isfinite() if save_lse else lse == 97).all().item())
+
     def test_wan_sampled_anchor_retains_all_four_score_quarters(self):
         path = Path(os.environ["DIRECTP_EXTENSION"])
         ext = load(path, os.getenv("DIRECTP_MODULE", path.name.split(".")[0]))
@@ -74,35 +134,20 @@ class TestDenseDirectP(unittest.TestCase):
         ):
             self.skipTest("requires the Wan bundle's shiftless 128-key anchor")
 
-        batch, seq, heads, kv_heads = (top[k] for k in ("batch", "seqlen", "heads", "kv_heads"))
+        batch, seq, heads = (top[k] for k in ("batch", "seqlen", "heads"))
         tiles = seq // 128
-        scale_pages = 1 if top["nv_qk_compact_folded_scales"] else 2
-
-        def filled(shape, byte, dtype):
-            return torch.full(shape, byte, device="cuda", dtype=torch.uint8).view(dtype)
-
-        fp4, scale_dtype = torch.float4_e2m1fn_x2, torch.float8_e4m3fn
-        q = filled((batch, heads, seq, 64), 0x22, fp4)
-        k = filled((batch, kv_heads, seq, 64), 0x22, fp4)
-        qs = filled((batch, tiles, heads * scale_pages, 512), 0x38, scale_dtype)
-        ks = filled((batch, 2 * tiles, kv_heads * scale_pages, 512), 0x38, scale_dtype)
-        q_global = torch.ones((batch, heads), dtype=torch.float32, device="cuda")
-        k_global = torch.ones((batch, kv_heads), dtype=torch.float32, device="cuda")
         # Every score is equal. A repeated identity V tile exposes the weight
         # of each key position in a different output channel, including Q1 and Q2.
         identity = torch.eye(128, device="cuda", dtype=torch.uint8) * 7
         v = (identity[:, ::2] | (identity[:, 1::2] << 4)).repeat(1, tiles)
-        v = v.expand(batch, kv_heads, 128, seq // 2).contiguous().view(fp4)
-        vs = filled((batch, tiles, kv_heads, 512), 127, scale_dtype)
+        inputs = uniform_native_inputs(top, v, k_byte=0x22)
         out = torch.empty((batch, seq, heads, 128), dtype=torch.bfloat16, device="cuda")
         lse = torch.empty((batch, heads, 1, seq), dtype=torch.float32, device="cuda")
         with patch.dict(os.environ, {"TK_FA4_FP4PV_FWD_CONFIG": top["route"]}):
             for save_lse in (True, False):
                 out.fill_(math.nan)
                 lse.fill_(math.nan if save_lse else 17.0)
-                ext.forward_hao_direct_fp4pv(
-                    q, qs, q_global, k, ks, k_global, v, vs, out, lse, 0, True, save_lse
-                )
+                ext.forward_hao_direct_fp4pv(*inputs, out, lse, 0, True, save_lse)
                 self.assertTrue((out == 1.0 / 128).all().item())
                 self.assertTrue((lse.isfinite() if save_lse else lse == 17.0).all().item())
 

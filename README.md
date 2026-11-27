@@ -87,8 +87,9 @@ each build its own `MODULE` and `OUT`, or use the distinct default names.
 The loaded extension reports the active mode in
 `read_hao_direct_topology()["mx_overflow_guard"]`. Use commit `b15a85e` to
 replay the November bug report at its reported revision. The current shiftless
-build includes a fix for reading scores in the 128-key Wan anchor. Run each
-revision in a fresh Python process when its bundle uses the same module names.
+build retains all four score quarters in the 128-key Wan anchor and waits for
+the final output reads before releasing tensor memory. Run each revision in a
+fresh Python process when its bundle uses the same module names.
 
 For captured calls, use the harness's batch, truncated sequence length, head
 count, and policy. The Wan bundle builder accepts `--overflow-guard 0`
