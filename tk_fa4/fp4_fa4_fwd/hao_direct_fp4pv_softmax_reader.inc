@@ -4201,6 +4201,16 @@
                 }
             }
 
+            if constexpr (FiniteScale && C::HAO_DIRECT_SHARED_P_LOOKAHEAD) {
+                // This lane owns its row through the denominator reduction.
+                // The next key can overwrite it only after this lane acquires
+                // its PV completion. Keep Q1 in registers and shorten the
+                // lifetime of the six upper words from earlier quarter stores.
+                hao_direct_reload_dense_p_upper_words<2>(shared_p[Stage], denom[2].words);
+                hao_direct_reload_dense_p_upper_words<0>(shared_p[Stage], denom[0].words);
+                hao_direct_reload_dense_p_upper_words<3>(shared_p[Stage], denom[3].words);
+            }
+
             if constexpr (DeferredDenseMass) {
                 // Keep the lower PRMT lookup word in a general register for
                 // all four quarters. Lane zero supplies the unmodified table.

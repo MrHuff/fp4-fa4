@@ -6681,6 +6681,22 @@ hao_direct_accumulate_mxfp4_scaled_mass_log_domain(
     scaled_mass = __fmaf_rn(mass, term_scale, scaled_mass);
 }
 
+// The shared-P producer writes each 32-score quarter as one 16-byte
+// aligned vector in the tile's native swizzle. Reload its last eight bytes
+// through the identical row and column mapping after the PV handoff.
+template <int Quarter, typename PTile>
+__device__ __forceinline__ void hao_direct_reload_dense_p_upper_words(
+    PTile &tile, uint32_t (&words)[4]
+) {
+    const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(&tile.data[0]));
+    const uint32_t address = PTile::idx(base, {int(warpgroup::laneid()), 16 * Quarter});
+    asm volatile(
+        "ld.shared.v2.b32 {%0, %1}, [%2+8];"
+        : "=r"(words[2]), "=r"(words[3])
+        : "r"(address)
+        : "memory");
+}
+
 struct hao_direct_dense_denom_quarter {
     uint32_t words[4];
     uint32_t scale_code;
