@@ -80,9 +80,9 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         help=(
-            "Binary-exponent margin for the 128-key sampled anchor when "
-            "--overflow-guard=0 (0-126, default 110 for 1.3B and 112 for 14B). "
-            "Online normalization always uses zero."
+            "With --overflow-guard=0, add this value times ln(2) to the "
+            "128-key sampled maximum before QK scaling (0-126, default 110 "
+            "for 1.3B and 112 for 14B). Online normalization uses zero."
         ),
     )
     parser.add_argument(

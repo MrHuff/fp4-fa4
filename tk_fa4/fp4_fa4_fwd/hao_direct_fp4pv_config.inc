@@ -824,9 +824,9 @@ struct hao_direct_arithmetic_base
 #define TK_HAO_DIRECT_FP4PV_MX_GLOBAL_ANCHOR_BIAS_X8 0
 #endif
 #ifndef TK_HAO_DIRECT_FP4PV_MX_GLOBAL_ANCHOR_MARGIN_LOG2
-// Shift the represented probabilities down by an exact power of two. The
-// E8M0 exponent absorbs this shift, preserving E2M1 payload codes while
-// keeping the FP32 numerator and denominator away from overflow.
+// The shiftless reader adds margin * ln(2) to the sampled raw QK maximum.
+// Its effective shift in log2(P) also includes the head's QK decode and
+// attention scale. A later key can exceed the sampled maximum and margin.
 #define TK_HAO_DIRECT_FP4PV_MX_GLOBAL_ANCHOR_MARGIN_LOG2 0
 #endif
 #ifndef TK_HAO_DIRECT_FP4PV_MX_ANCHOR_AFFINE_HOIST
