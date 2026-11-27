@@ -2231,12 +2231,10 @@ struct config_fp4pv_hao_direct
         !HAO_DIRECT_ROWMAX_PACK_CEILING && !HAO_DIRECT_FAKE_DENOM_CEILING &&
         !HAO_DIRECT_MX_SKIP_ZERO_SCALE_MASK && !HAO_DIRECT_MX_DUAL_LSE_DENOM &&
         !HAO_DIRECT_MX_LOG_LUT && !HAO_DIRECT_MX_DIRECT_LOG_CODE;
-    // Screen local scale bytes once when a long online launch can use the
-    // certified affine/native pack. The shift leaves a strict margin below
-    // E2M1's first positive rounding boundary, including at either affine limit.
-    static constexpr bool HAO_DIRECT_CHECK_DENSE_QK_SCALES =
+    // The shift leaves a strict margin below E2M1's first positive rounding
+    // boundary for these affine and native encoders.
+    static constexpr bool HAO_DIRECT_DENSE_SCALE_FAMILY =
         HAO_DIRECT_DENSE_GROUP_P_STORES && HAO_DIRECT_DENSE_DENOM_CONFIG &&
-        (SEQ_LEN >= 32768 || (SEQ_LEN >= 16384 && HEADS >= 8)) &&
         HAO_DIRECT_MX_PAIR_LOAD_SCAN && HAO_DIRECT_MX_MAX_SAMPLE_STRIDE == 1 &&
         (HAO_DIRECT_DENSE_SOFTWARE_MAX ||
          (HAO_DIRECT_SM103_LDRED && HAO_DIRECT_SM103_LDRED_STAGE0_MASK == 15 &&
@@ -2246,12 +2244,15 @@ struct config_fp4pv_hao_direct
         (HAO_DIRECT_STAGE1_AFFINE_MASK & 14u) == 14u &&
         HAO_DIRECT_MX_AFFINE_A >= 1.f && HAO_DIRECT_MX_AFFINE_A <= 2.f &&
         HAO_DIRECT_MX_AFFINE_B >= 0.f && HAO_DIRECT_MX_AFFINE_B <= 2.f;
+    static constexpr bool HAO_DIRECT_CHECK_DENSE_QK_SCALES =
+        HAO_DIRECT_DENSE_SCALE_FAMILY &&
+        (SEQ_LEN >= 32768 || (SEQ_LEN >= 16384 && HEADS >= 8));
     static constexpr bool HAO_DIRECT_FINITE_P_SCALE = false;
     // Two ordinary dense score banks share their retired Q0 space with QK scales.
     // The lookahead reader retains Q0 and Q2, streams Q3 and Q1, and publishes
     // a complete P tile and scale word before the matching native MXFP4 PV.
     static constexpr bool HAO_DIRECT_SHARED_P_LOOKAHEAD =
-        SEQ_LEN >= 49152 && HAO_DIRECT_CHECK_DENSE_QK_SCALES &&
+        SEQ_LEN >= 4096 && HAO_DIRECT_DENSE_SCALE_FAMILY &&
         HAO_DIRECT_SM103_LDRED && !HAO_DIRECT_GLOBAL_ANCHOR &&
         !HAO_DIRECT_MX_Q3_CORR_WG && !HAO_DIRECT_MX_DUAL_Q3_CORR_WG &&
         !HAO_DIRECT_MX_DUAL_Q3_SMEM_WG && !HAO_DIRECT_MX_DUAL_Q3_TMEM_WG &&

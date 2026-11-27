@@ -185,7 +185,8 @@ class TestDenseDirectP(unittest.TestCase):
         )
         if (
             fast_affine and top.get("mx_overflow_guard") and top["mx_quantized_denom"]
-            and top["mx_scale_select"] == 1
+            and top["mx_scale_select"] == 1 and top["mx_p_effective_max"] == 6
+            and top["mx_pwl_exp2_mode"] == 23 and top["mx_max_sample_bias_x2"] == 0
             and not (top["mx_global_anchor128"] or top["mx_global_anchor32"])
         ):
             cases.append("scale_rounding_boundary")
