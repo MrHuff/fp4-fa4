@@ -126,7 +126,6 @@ class TestDenseDirectP(unittest.TestCase):
         top = ext.read_hao_direct_topology()
         self.assertFalse(top["causal"])
         self.assertEqual((top["dqk"], top["dvo"], top["key_tile"]), (128, 128, 128))
-        self.assertEqual(top["heads"], top["kv_heads"])
         self.assertGreaterEqual(top["seqlen"], 256)
         self.assertEqual(top["debug_lse_stat"], 0)
         cases = [
@@ -141,7 +140,9 @@ class TestDenseDirectP(unittest.TestCase):
                     self.check_case(ext, top, case)
 
     def check_case(self, ext, top, case):
-        batch, seq, heads, dim = (top[key] for key in ("batch", "seqlen", "heads", "dqk"))
+        batch, seq, heads, kv_heads, dim = (
+            top[key] for key in ("batch", "seqlen", "heads", "kv_heads", "dqk")
+        )
         q = torch.full((seq,), 4, device="cuda", dtype=torch.bfloat16)
         k = torch.full_like(q, 4)
         v = torch.full_like(q, 16)
@@ -211,19 +212,20 @@ class TestDenseDirectP(unittest.TestCase):
             (32, 4, seq // 128, 4, dim // 64, heads, batch),
             0x38, device="cuda", dtype=torch.uint8,
         )
-        v_bshd = v.view(1, seq, 1, 1).expand(batch, seq, heads, dim)
+        v_bshd = v.view(1, seq, 1, 1).expand(batch, seq, kv_heads, dim)
         if case in ("stage_rescale", "lane_rescale", "next_query_pair"):
             stripes = v.new_tensor([1, -2, 4, -0.5, -1, 2, -4, 0.5]).repeat_interleave(16)
             v_bshd = v_bshd * stripes
             expected_o = expected_o[:, None] * stripes
         v_packed, v_scales = quantize_mxfp4_v_effective_max(v_bshd, 6.0)
         p = prepare_native_inputs(
-            pack_qk(q, batch, heads, dim), pack_qk(k, batch, heads, dim), v_packed,
-            scales, scales, v_scales, "nvfp4", "mxfp4", batch, seq, heads, dim, dim,
+            pack_qk(q, batch, heads, dim), pack_qk(k, batch, kv_heads, dim), v_packed,
+            scales, scales[..., :kv_heads, :], v_scales, "nvfp4", "mxfp4", batch, seq, heads, dim, dim,
+            kv_heads=kv_heads,
             compact_folded_qk_scales=top["nv_qk_compact_folded_scales"],
             q_global_decode=q_decode,
         )
-        out = torch.full(v_bshd.shape, torch.nan, device="cuda", dtype=torch.bfloat16)
+        out = torch.full((batch, seq, heads, dim), torch.nan, device="cuda", dtype=torch.bfloat16)
         lse = torch.full((batch, heads, 1, seq), torch.nan, device="cuda", dtype=torch.float32)
         ext.forward_hao_direct_fp4pv(
             p.q_fp4_bhsd, p.q_scale_prepared, p.q_global_scale,
