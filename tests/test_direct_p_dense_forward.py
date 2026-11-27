@@ -108,6 +108,11 @@ class TestDenseDirectP(unittest.TestCase):
             [1, -1, 0.5, -0.5, 0.25, -0.25, 0], dtype=torch.bfloat16, device="cuda"
         )[index]
         expected = values.repeat_interleave(heads // kv_heads, dim=0)
+        # Successive two-stage jobs use opposite query signs. They still
+        # return the constant V, but must normalize with their own row sums.
+        q_tiles = inputs[0].view(torch.uint8).view(batch, heads, seq // 128, 128, 64)
+        q_tiles[:, :, 2::4].fill_(0xAA)
+        q_tiles[:, :, 3::4].fill_(0xAA)
         out = torch.empty((batch, seq, heads, 128), dtype=torch.bfloat16, device="cuda")
         lse = torch.empty((batch, heads, 1, seq), dtype=torch.float32, device="cuda")
         with patch.dict(os.environ, {"TK_FA4_FP4PV_FWD_CONFIG": top["route"]}):

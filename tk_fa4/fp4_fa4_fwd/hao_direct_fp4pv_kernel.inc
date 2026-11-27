@@ -198,7 +198,7 @@ __device__ __forceinline__ void hao_direct_fp4pv_wait(
 
 template <typename C>
 __device__ __forceinline__ void hao_direct_publish_row_stats(semaphore &full) {
-    if constexpr (C::HAO_DIRECT_DENSE_ONLINE_MX) {
+    if constexpr (C::HAO_DIRECT_DENSE_ONLINE_MX || C::HAO_DIRECT_SHIFTLESS_ROW_STATS) {
         // Each of the 128 reader lanes releases its own row's stores.
         arrive(full);
     } else {
@@ -9495,7 +9495,8 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
             }
             init_semaphore(q1_scale_full[stage], 0, 4);
             init_semaphore(output_full[stage], 0, 1);
-            constexpr int correction_arrivals = C::HAO_DIRECT_DENSE_ONLINE_MX ? C::Mb : 4;
+            constexpr int correction_arrivals =
+                (C::HAO_DIRECT_DENSE_ONLINE_MX || C::HAO_DIRECT_SHIFTLESS_ROW_STATS) ? C::Mb : 4;
             init_semaphore(
                 softmax_corr_full[stage], 0, correction_arrivals);
             init_semaphore(
@@ -13451,10 +13452,12 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                     softmax_consumer_phase);
                 hao_direct_n96_lifecycle_stamp<C>(
                     g, 24 + row_group, 2);
-                // The next job can publish its first factor here. Its final
-                // row statistics need another empty phase after this epilogue.
-                if (C::HAO_DIRECT_DENSE_ONLINE_MX || warp::elect_leader()) {
-                    arrive(softmax_corr_empty[stage]);
+                // Online readers can publish their next correction factor here.
+                // They acquire a later empty phase before publishing final statistics.
+                if constexpr (!C::HAO_DIRECT_SHIFTLESS_ROW_STATS) {
+                    if (C::HAO_DIRECT_DENSE_ONLINE_MX || warp::elect_leader()) {
+                        arrive(softmax_corr_empty[stage]);
+                    }
                 }
                 hao_direct_fp4pv_wait(
                     output_full[stage],
@@ -13499,6 +13502,11 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                         C::HAO_DIRECT_MX_ALTERNATE_LSE_STAT
                             ? &lse_sum_smem[1]
                             : nullptr);
+                }
+                // The next job may overwrite this stage's statistics once
+                // every consumer has finished reading its current row.
+                if constexpr (C::HAO_DIRECT_SHIFTLESS_ROW_STATS) {
+                    arrive(softmax_corr_empty[stage]);
                 }
                 if (warp::elect_leader()) {
                     arrive(corr_epi_full[stage]);
