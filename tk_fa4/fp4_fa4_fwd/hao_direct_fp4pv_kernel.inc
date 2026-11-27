@@ -58,6 +58,28 @@ __device__ __forceinline__ float hao_direct_max3_f32(
     return result;
 }
 
+// A full software-scanned quarter has 32 scores plus its initial -infinity.
+// A ternary maximum consumes these 33 operands in 16 instructions. Keeping
+// -infinity as an operand also preserves an all-NaN quarter's previous result.
+__device__ __forceinline__ float hao_direct_dense_quarter_max(const score_quarter_regs &scores) {
+    const float p0 = hao_direct_max3_f32(scores.v0.x, scores.v0.y, scores.v1.x);
+    const float p1 = hao_direct_max3_f32(scores.v1.y, scores.v2.x, scores.v2.y);
+    const float p2 = hao_direct_max3_f32(scores.v3.x, scores.v3.y, scores.v4.x);
+    const float p3 = hao_direct_max3_f32(scores.v4.y, scores.v5.x, scores.v5.y);
+    const float p4 = hao_direct_max3_f32(scores.v6.x, scores.v6.y, scores.v7.x);
+    const float p5 = hao_direct_max3_f32(scores.v7.y, scores.v8.x, scores.v8.y);
+    const float p6 = hao_direct_max3_f32(scores.v9.x, scores.v9.y, scores.v10.x);
+    const float p7 = hao_direct_max3_f32(scores.v10.y, scores.v11.x, scores.v11.y);
+    const float p8 = hao_direct_max3_f32(scores.v12.x, scores.v12.y, scores.v13.x);
+    const float p9 = hao_direct_max3_f32(scores.v13.y, scores.v14.x, scores.v14.y);
+    const float p10 = hao_direct_max3_f32(scores.v15.x, scores.v15.y, base_types::constants<float>::neg_infty());
+    const float p11 = hao_direct_max3_f32(p0, p1, p2);
+    const float p12 = hao_direct_max3_f32(p3, p4, p5);
+    const float p13 = hao_direct_max3_f32(p6, p7, p8);
+    const float p14 = hao_direct_max3_f32(p9, p10, p11);
+    return hao_direct_max3_f32(p12, p13, p14);
+}
+
 template <typename C>
 __device__ __forceinline__ void hao_direct_reduce_q1_score_quarter(
     score_quarter_regs &scores,

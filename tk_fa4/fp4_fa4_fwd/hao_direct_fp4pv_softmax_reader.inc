@@ -83,6 +83,7 @@
         Sm103LdRedQ1 || Sm103LdRedQ2;
     constexpr bool FusedDenseScan = C::HAO_DIRECT_DENSE_ONLINE_MX &&
         C::HAO_DIRECT_MX_PAIR_LOAD_SCAN && Sm103LdRedMask == 0xfu;
+    constexpr bool ExactDenseScan = FusedDenseScan || C::HAO_DIRECT_DENSE_SOFTWARE_MAX;
     const int reader_warp = warpgroup::warpid();
     const Score score_owned =
         tm.template allocate<Score>(Stage == 0 ? S0 : S1);
@@ -3866,7 +3867,7 @@
             float quarter_max3 =
                 base_types::constants<float>::neg_infty();
             constexpr bool RetainQ0 = C::HAO_DIRECT_MX_RETAIN_Q0 ||
-                (FusedDenseScan && !C::HAO_DIRECT_GLOBAL_ANCHOR);
+                (ExactDenseScan && !C::HAO_DIRECT_GLOBAL_ANCHOR);
             if constexpr (FusedDenseScan) {
                 if constexpr (!RetainQ0) {
                     quarter_max0 = upstream_load_score_quarter_x32_red<0, C>(
@@ -3887,15 +3888,24 @@
                     hao_direct_max3_f32(old_max, quarter_max2, quarter_max0),
                     quarter_max3, quarter_max1);
             } else if constexpr (C::HAO_DIRECT_MX_PAIR_LOAD_SCAN) {
+                // Keep Q0 across the Q2 encode when the ordinary reader reuses it.
+                auto &q0_scores = C::HAO_DIRECT_DENSE_SOFTWARE_MAX && RetainQ0 ? retained_q0 : scratch;
+                auto reduce_quarter = [&](score_quarter_regs &values, float &peak) {
+                    if constexpr (C::HAO_DIRECT_DENSE_SOFTWARE_MAX) {
+                        peak = hao_direct_dense_quarter_max(values);
+                    } else {
+                        upstream_reduce_score_quarter<C>(values, peak);
+                    }
+                };
                 upstream_load_score_quarter_x32<0, C, false>(
-                    scratch, score_row_base, n, query_tile);
+                    q0_scores, score_row_base, n, query_tile);
                 upstream_load_score_quarter_x32<1, C, false>(
                     paired_scan, score_row_base, n, query_tile);
                 tensor_load_wait();
-                upstream_reduce_score_quarter<C>(
-                    scratch, quarter_max0);
+                reduce_quarter(
+                    q0_scores, quarter_max0);
                 tile_max = fmaxf(tile_max, quarter_max0);
-                upstream_reduce_score_quarter<C>(
+                reduce_quarter(
                     paired_scan, quarter_max1);
                 tile_max = fmaxf(tile_max, quarter_max1);
                 upstream_load_score_quarter_x32<3, C, false>(
@@ -3903,10 +3913,10 @@
                 upstream_load_score_quarter_x32<2, C, false>(
                     scratch, score_row_base, n, query_tile);
                 tensor_load_wait();
-                upstream_reduce_score_quarter<C>(
+                reduce_quarter(
                     paired_scan, quarter_max3);
                 tile_max = fmaxf(tile_max, quarter_max3);
-                upstream_reduce_score_quarter<C>(
+                reduce_quarter(
                     scratch, quarter_max2);
                 tile_max = fmaxf(tile_max, quarter_max2);
             } else if constexpr (!C::HAO_DIRECT_MX_RETAIN_Q0) {
@@ -3988,7 +3998,7 @@
 
             constexpr uint32_t OnlineAffineMask =
                 C::HAO_DIRECT_DENSE_ONLINE_MX ? StageAffineMask : 0;
-            constexpr bool DeferredDenseMass = FusedDenseScan &&
+            constexpr bool DeferredDenseMass = ExactDenseScan &&
                 C::HAO_DIRECT_MX_LOG2_QUANT && C::HAO_DIRECT_MX_QUANTIZED_DENOM &&
                 C::HAO_DIRECT_MX_SCALE_SELECT == 1 && C::HAO_DIRECT_MX_P_EFFECTIVE_MAX == 6 &&
                 C::HAO_DIRECT_MX_STORED_SCALE_SHIFT_LOG2 > 0 &&
