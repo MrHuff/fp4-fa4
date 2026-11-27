@@ -9848,7 +9848,22 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
         __syncthreads();
     }
 
-    const int warp_id = int(threadIdx.x) >> 5;
+    constexpr bool guarded_producer_registers =
+        C::HAO_DIRECT_DENSE_COMBINED_P && C::SOFTMAX_STAGE0_REGS == 160 &&
+        C::SOFTMAX_REGS == 160 && C::CORRECTION_ACTIVE_REGS == 128;
+    constexpr bool shiftless_producer_registers =
+        TK_HAO_DIRECT_DENSE_SHIFTLESS_PRESET && !C::HAO_DIRECT_MX_DUAL_ISSUER &&
+        ((C::SOFTMAX_STAGE0_REGS == 200 && C::SOFTMAX_REGS == 208 &&
+          C::CORRECTION_ACTIVE_REGS == 56) ||
+         (C::SOFTMAX_STAGE0_REGS == 184 && C::SOFTMAX_REGS == 184 &&
+          C::CORRECTION_ACTIVE_REGS == 96));
+    constexpr bool use_dense_producer_registers =
+        C::PRODUCER_REGS == 48 && (guarded_producer_registers || shiftless_producer_registers);
+    constexpr int producer_group_registers = shiftless_producer_registers ? 48 : 64;
+    // Give ptxas a warp-uniform role index while keeping the physical warp numbering.
+    const int warp_id = use_dense_producer_registers
+        ? __shfl_sync(0xffffffffu, int(threadIdx.x) >> 5, 0)
+        : (int(threadIdx.x) >> 5);
     const int cta_rank =
         C::HAO_DIRECT_SM103_GROUP2 ? cluster_ctarank() : 0;
     if constexpr (C::HAO_DIRECT_SM103_GROUP2) {
@@ -10190,9 +10205,17 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
             return;
         }
     }
+    // All four producer warps donate at the same setmaxnreg before taking their roles.
+    if constexpr (use_dense_producer_registers) {
+        if (warp_id >= 12) {
+            warpgroup::decrease_registers<producer_group_registers>();
+        }
+    }
     if (warp_id == 14 &&
         (!C::HAO_DIRECT_SM103_GROUP2 || cta_rank == 0)) {
-        warpgroup::decrease_registers<C::AUXILIARY_REGS>();
+        if constexpr (!use_dense_producer_registers) {
+            warpgroup::decrease_registers<C::AUXILIARY_REGS>();
+        }
         const bool leader = warp::elect_leader();
         int q_producer_phase = 1;
         int kv_producer_item = 0;
@@ -10615,7 +10638,9 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
         if (warp::elect_leader()) {
             hao_direct_n96_lifecycle_stamp<C>(g, 55, 18);
         }
-        warpgroup::decrease_registers<C::PRODUCER_REGS>();
+        if constexpr (!use_dense_producer_registers) {
+            warpgroup::decrease_registers<C::PRODUCER_REGS>();
+        }
         const bool leader = warp::elect_leader();
         if (leader) {
             hao_direct_n96_lifecycle_stamp<C>(g, 55, 19);
@@ -13483,7 +13508,9 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
             }
         }
     } else if (warp_id == 13) {
-        warpgroup::decrease_registers<C::AUXILIARY_REGS>();
+        if constexpr (!use_dense_producer_registers) {
+            warpgroup::decrease_registers<C::AUXILIARY_REGS>();
+        }
         int epi_consumer_phase = 0;
         for (int logical_job = hao_direct_logical_job_start<C>();
              logical_job < C::LOGICAL_JOBS;
@@ -13525,7 +13552,9 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
     } else if (
         warp_id == 15 &&
         C::HAO_DIRECT_MX_QK_SCALE_OFFLOAD) {
-        warpgroup::decrease_registers<C::EMPTY_REGS>();
+        if constexpr (!use_dense_producer_registers) {
+            warpgroup::decrease_registers<C::EMPTY_REGS>();
+        }
         const bool leader = warp::elect_leader();
         int kv_scale_item = 0;
         int sfqk_scale_phase = 0;
@@ -13581,7 +13610,9 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
         C::HAO_DIRECT_SM103_GROUP2 &&
         C::QUERY_STAGES == 2 &&
         cta_rank == 0) {
-        warpgroup::decrease_registers<C::EMPTY_REGS>();
+        if constexpr (!use_dense_producer_registers) {
+            warpgroup::decrease_registers<C::EMPTY_REGS>();
+        }
         const bool leader = warp::elect_leader();
         int release_item = 0;
         int score_release_phase = 0;
@@ -13632,7 +13663,9 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
             output_release_phase ^= 1;
         }
     } else {
-        warpgroup::decrease_registers<C::EMPTY_REGS>();
+        if constexpr (!use_dense_producer_registers) {
+            warpgroup::decrease_registers<C::EMPTY_REGS>();
+        }
     }
     // Warp 0 frees TMEM when its allocator goes out of scope. All correction
     // warps must finish reading the last job's output before that happens.
