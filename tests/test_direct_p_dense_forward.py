@@ -2,6 +2,9 @@
 
 DIRECTP_EXTENSION=/path/to/extension.so DIRECTP_MODULE=module_name \
     python -m unittest discover -s tests -p test_direct_p_dense_forward.py -v
+
+With HAO_SEQ_LEN=1024, HAO_HEADS=2, and HAO_PHYSICAL_GRID_CAP=1, a single
+CTA processes eight jobs. This exercises stage reuse and the last job's TMEM lifetime.
 """
 
 import math
@@ -68,7 +71,7 @@ class TestDenseDirectP(unittest.TestCase):
         self.assertGreaterEqual(top["seqlen"], 256)
         self.assertEqual(top["debug_lse_stat"], 0)
         with patch.dict(os.environ, {"TK_FA4_FP4PV_FWD_CONFIG": top["route"]}):
-            for case in ("positive", "negative", "late_maximum", "ordinary"):
+            for case in ("positive", "negative", "late_maximum", "ordinary", "stage_rescale"):
                 with self.subTest(case=case):
                     self.check_case(ext, top, case)
 
@@ -77,6 +80,7 @@ class TestDenseDirectP(unittest.TestCase):
         q = torch.full((seq,), 4, device="cuda", dtype=torch.bfloat16)
         k = torch.full_like(q, 4)
         v = torch.full_like(q, 16)
+        query_group = seq // 2
         if case == "negative":
             k.fill_(-4)
         elif case == "late_maximum":
@@ -93,13 +97,23 @@ class TestDenseDirectP(unittest.TestCase):
             k[seq // 2 :] = 0.5
             v.fill_(1)
             v[seq // 2 :] = -1
+        elif case == "stage_rescale":
+            # The two 128-row stages see successive maxima in different key
+            # tiles. Each pair of correction loads also sees distinct V stripes.
+            query_group = 128
+            q.fill_(1)
+            q.view(-1, 2, query_group)[:, 1] = -1
+            k.zero_()
+            k[0], k[seq // 4], k[seq // 2], k[-2] = 1, -2, 2, 4
+            v.fill_(1)
+            v[-2] = -1
 
         # Two query values cover all rows and heads. Repeated channels make
         # q*k*sqrt(dim) the exact scaled dot product without an S-by-S allocation.
         # Exercise scores beyond 9,000 binades through the per-head Q scale.
         q_decode = 64.0 if case == "late_maximum" else 1.0
         scores = (
-            q[[0, seq // 2]].float()[:, None] * q_decode
+            q[[0, query_group]].float()[:, None] * q_decode
             * k.float()[None, :] * math.sqrt(dim)
         )
         expected_o = scores.softmax(dim=-1) @ v.float()
@@ -115,6 +129,10 @@ class TestDenseDirectP(unittest.TestCase):
             0x38, device="cuda", dtype=torch.uint8,
         )
         v_bshd = v.view(1, seq, 1, 1).expand(batch, seq, heads, dim)
+        if case == "stage_rescale":
+            stripes = v.new_tensor([1, -2, 4, -0.5, -1, 2, -4, 0.5]).repeat_interleave(16)
+            v_bshd = v_bshd * stripes
+            expected_o = expected_o[:, None] * stripes
         v_packed, v_scales = quantize_mxfp4_v_effective_max(v_bshd, 6.0)
         p = prepare_native_inputs(
             pack_qk(q, batch, heads, dim), pack_qk(k, batch, heads, dim), v_packed,
@@ -129,9 +147,10 @@ class TestDenseDirectP(unittest.TestCase):
             p.k_fp4_bhsd, p.k_scale_prepared, p.k_global_scale,
             p.v_fp4_bhds, p.v_scale_prepared, out, lse, 0, True, True,
         )
-        for i, rows in enumerate((slice(0, seq // 2), slice(seq // 2, seq))):
-            actual_o = out[:, rows].float()
-            actual_lse = lse[..., rows]
+        output_groups = out.unflatten(1, (-1, 2, query_group)).unbind(2)
+        lse_groups = lse.unflatten(-1, (-1, 2, query_group)).unbind(-2)
+        for i, (actual_o, actual_lse) in enumerate(zip(output_groups, lse_groups)):
+            actual_o = actual_o.float()
             # Ordinary rows mix two nonzero probabilities in an MXFP4 block.
             # Their represented weights depend on the policy's K/V order.
             torch.testing.assert_close(

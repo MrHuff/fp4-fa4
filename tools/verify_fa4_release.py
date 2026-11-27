@@ -98,7 +98,7 @@ EXPECTED_HAO_NON_CODE_OMISSIONS = [
     "assets/flashattn_banner.pdf",
 ]
 EXPECTED_MATERIALIZED_TREES = {
-    "tk_fa4": "79a2e9c2fce8dc36a51d05d044c111e0d40f9fdc",
+    "tk_fa4": "353c2cd1d65dc1a882cdf3d8ff5b0e8e5f21ba88",
     "TK_quantisation": "e26f1b83d85f9805dcbe726afe2b464450cac84c",
     "baseline_kernels": "5242c6d77a09cbd415b6d11e100657e0810aa4dd",
     "fused_ops": "efb0668033a9eeee8a95b21759664d6d49f5decc",

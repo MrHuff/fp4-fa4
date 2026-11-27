@@ -81,6 +81,8 @@
         C::Nb >= 128 && (Sm103LdRedMask & 0x8u) != 0;
     constexpr bool Sm103LdRedQ12LoadPath =
         Sm103LdRedQ1 || Sm103LdRedQ2;
+    constexpr bool FusedDenseScan = C::HAO_DIRECT_DENSE_ONLINE_MX &&
+        C::HAO_DIRECT_MX_PAIR_LOAD_SCAN && Sm103LdRedMask == 0xfu;
     const int reader_warp = warpgroup::warpid();
     const Score score_owned =
         tm.template allocate<Score>(Stage == 0 ? S0 : S1);
@@ -104,6 +106,12 @@
             ? scale_base_owned
             : score_owned.addr;
 
+    uint32_t uniform_score_row = 0;
+    if constexpr (FusedDenseScan) {
+        // All lanes in a reader warp use the same TMEM row throughout the key loop.
+        const uint32_t address = score_owned.addr + (reader_warp * 32 << 16);
+        uniform_score_row = __shfl_sync(0xffffffffu, address, 0);
+    }
     int score_phase = 0;
     int corr_producer_phase = 1;
     int q3_sum_consumer_phase = 0;
@@ -275,7 +283,8 @@
                     continue;
                 }
             }
-            const uint32_t score_row_base =
+
+            const uint32_t score_row_base = FusedDenseScan ? uniform_score_row :
                 score_owned.addr + (reader_warp * 32 << 16);
 
             if constexpr (
@@ -876,10 +885,7 @@
                         correction_owned,
                         warpgroup::laneid(),
                         1.0f);
-                    __threadfence_block();
-                    if (warp::elect_leader()) {
-                        arrive(softmax_corr_full[Stage]);
-                    }
+                    hao_direct_publish_row_stats<C>(softmax_corr_full[Stage]);
                 }
 
                 float tile_sum =
@@ -983,10 +989,7 @@
                         correction_owned,
                         warpgroup::laneid(),
                         1.0f);
-                    __threadfence_block();
-                    if (warp::elect_leader()) {
-                        arrive(softmax_corr_full[Stage]);
-                    }
+                    hao_direct_publish_row_stats<C>(softmax_corr_full[Stage]);
                 }
 
                 score_quarter_regs scratch;
@@ -1123,10 +1126,7 @@
                     correction_owned,
                     warpgroup::laneid(),
                     correction);
-                __threadfence_block();
-                if (warp::elect_leader()) {
-                    arrive(softmax_corr_full[Stage]);
-                }
+                hao_direct_publish_row_stats<C>(softmax_corr_full[Stage]);
 
                 // All score values are now register-resident. Both the Q/K
                 // scale writer and packed P may safely reclaim score TMEM.
@@ -1267,10 +1267,7 @@
                     correction_owned,
                     warpgroup::laneid(),
                     correction);
-                __threadfence_block();
-                if (warp::elect_leader()) {
-                    arrive(softmax_corr_full[Stage]);
-                }
+                hao_direct_publish_row_stats<C>(softmax_corr_full[Stage]);
 
                 upstream_reduce_score_quarter<C>(
                     scratch, quarter_max);
@@ -1459,10 +1456,7 @@
                     correction_owned,
                     warpgroup::laneid(),
                     correction);
-                __threadfence_block();
-                if (warp::elect_leader()) {
-                    arrive(softmax_corr_full[Stage]);
-                }
+                hao_direct_publish_row_stats<C>(softmax_corr_full[Stage]);
 
                 upstream_load_score_quarter_x32<2, C>(
                     scratch,
@@ -1620,10 +1614,7 @@
                     correction_owned,
                     warpgroup::laneid(),
                     correction);
-                __threadfence_block();
-                if (warp::elect_leader()) {
-                    arrive(softmax_corr_full[Stage]);
-                }
+                hao_direct_publish_row_stats<C>(softmax_corr_full[Stage]);
 
                 float tile_sum =
                     hao_direct_transform_pack_fp4_quarter<2, C>(
@@ -1747,10 +1738,7 @@
                         correction_owned,
                         warpgroup::laneid(),
                         1.0f);
-                    __threadfence_block();
-                    if (warp::elect_leader()) {
-                        arrive(softmax_corr_full[Stage]);
-                    }
+                    hao_direct_publish_row_stats<C>(softmax_corr_full[Stage]);
                 }
 
                 if constexpr (Q01CorrectionOffload) {
@@ -3671,10 +3659,7 @@
                     correction_owned,
                     warpgroup::laneid(),
                     correction);
-                __threadfence_block();
-                if (warp::elect_leader()) {
-                    arrive(softmax_corr_full[Stage]);
-                }
+                hao_direct_publish_row_stats<C>(softmax_corr_full[Stage]);
 
                 float tile_sum =
                     hao_direct_store_mxfp4_scale_and_local_sum<
@@ -3809,10 +3794,7 @@
                     correction_owned,
                     warpgroup::laneid(),
                     correction);
-                __threadfence_block();
-                if (warp::elect_leader()) {
-                    arrive(softmax_corr_full[Stage]);
-                }
+                hao_direct_publish_row_stats<C>(softmax_corr_full[Stage]);
 
                 float tile_sum =
                     hao_direct_store_mxfp4_scale_and_quantized_sum<
@@ -3872,6 +3854,7 @@
             score_quarter_regs scratch;
             score_quarter_regs retained_q0;
             score_quarter_regs paired_scan;
+            const float old_max = row_max;
             float tile_max =
                 base_types::constants<float>::neg_infty();
             float quarter_max0 =
@@ -3882,8 +3865,6 @@
                 base_types::constants<float>::neg_infty();
             float quarter_max3 =
                 base_types::constants<float>::neg_infty();
-            constexpr bool FusedDenseScan = C::HAO_DIRECT_DENSE_ONLINE_MX &&
-                C::HAO_DIRECT_MX_PAIR_LOAD_SCAN && Sm103LdRedMask == 0xfu;
             constexpr bool RetainQ0 = C::HAO_DIRECT_MX_RETAIN_Q0 ||
                 (FusedDenseScan && !C::HAO_DIRECT_GLOBAL_ANCHOR);
             if constexpr (FusedDenseScan) {
@@ -3891,19 +3872,20 @@
                     quarter_max0 = upstream_load_score_quarter_x32_red<0, C>(
                         scratch, score_row_base, n, query_tile);
                 }
-                quarter_max1 = upstream_load_score_quarter_x32_red<1, C>(
-                    paired_scan, score_row_base, n, query_tile);
-                quarter_max3 = upstream_load_score_quarter_x32_red<3, C>(
-                    paired_scan, score_row_base, n, query_tile);
+                quarter_max2 = upstream_load_score_quarter_x32_red<2, C>(
+                    scratch, score_row_base, n, query_tile);
                 if constexpr (RetainQ0) {
                     quarter_max0 = upstream_load_score_quarter_x32_red<0, C>(
                         retained_q0, score_row_base, n, query_tile);
                 }
-                quarter_max2 = upstream_load_score_quarter_x32_red<2, C>(
-                    scratch, score_row_base, n, query_tile);
+                quarter_max3 = upstream_load_score_quarter_x32_red<3, C>(
+                    paired_scan, score_row_base, n, query_tile);
+                quarter_max1 = upstream_load_score_quarter_x32_red<1, C>(
+                    paired_scan, score_row_base, n, query_tile);
                 tensor_load_wait();
-                tile_max = fmaxf(fmaxf(quarter_max0, quarter_max1),
-                                 fmaxf(quarter_max2, quarter_max3));
+                row_max = hao_direct_max3_f32(
+                    hao_direct_max3_f32(old_max, quarter_max2, quarter_max0),
+                    quarter_max3, quarter_max1);
             } else if constexpr (C::HAO_DIRECT_MX_PAIR_LOAD_SCAN) {
                 upstream_load_score_quarter_x32<0, C, false>(
                     scratch, score_row_base, n, query_tile);
@@ -3981,9 +3963,9 @@
                 }
             }
 
-            const float old_max = row_max;
-            const float candidate_max = fmaxf(row_max, tile_max);
-            row_max = candidate_max;
+            if constexpr (!FusedDenseScan) {
+                row_max = fmaxf(old_max, tile_max);
+            }
             const float correction =
                 n == 0
                     ? 1.0f
@@ -3993,10 +3975,7 @@
                 correction_owned,
                 warpgroup::laneid(),
                 correction);
-            __threadfence_block();
-            if (warp::elect_leader()) {
-                arrive(softmax_corr_full[Stage]);
-            }
+            hao_direct_publish_row_stats<C>(softmax_corr_full[Stage]);
 
             constexpr uint32_t OnlineAffineMask =
                 C::HAO_DIRECT_DENSE_ONLINE_MX ? StageAffineMask : 0;
@@ -4248,10 +4227,7 @@
                 warpgroup::laneid(),
                 alternate_lse_stat);
         }
-        __threadfence_block();
-        if (warp::elect_leader()) {
-            arrive(softmax_corr_full[Stage]);
-        }
+        hao_direct_publish_row_stats<C>(softmax_corr_full[Stage]);
         hao_direct_n96_lifecycle_stamp<C>(
             g, 16 + reader_warp, 99);
     }

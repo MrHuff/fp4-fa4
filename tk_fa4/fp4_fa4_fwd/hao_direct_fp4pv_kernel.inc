@@ -174,6 +174,19 @@ __device__ __forceinline__ void hao_direct_fp4pv_wait(
 #endif
 }
 
+template <typename C>
+__device__ __forceinline__ void hao_direct_publish_row_stats(semaphore &full) {
+    if constexpr (C::HAO_DIRECT_DENSE_ONLINE_MX) {
+        // Each of the 128 reader lanes releases its own row's stores.
+        arrive(full);
+    } else {
+        __threadfence_block();
+        if (warp::elect_leader()) {
+            arrive(full);
+        }
+    }
+}
+
 template <typename C, typename G>
 __device__ __forceinline__ void hao_direct_n96_lifecycle_stamp(
     const G &g,
@@ -622,6 +635,7 @@ struct hao_direct_pipeline_smem_layout {
     }
 };
 
+template <bool Wait = true>
 __device__ __forceinline__ void hao_direct_load_tmem_x16_to_regs(
     uint32_t source_addr,
     float2 (&values)[8]
@@ -640,7 +654,9 @@ __device__ __forceinline__ void hao_direct_load_tmem_x16_to_regs(
           "=f"(values[6].x), "=f"(values[6].y),
           "=f"(values[7].x), "=f"(values[7].y)
         : "r"(address));
-    tensor_load_wait();
+    if constexpr (Wait) {
+        tensor_load_wait();
+    }
 }
 
 __device__ __forceinline__ void hao_direct_restore_regs_x16_to_tmem(
@@ -685,6 +701,39 @@ hao_direct_restore_regs_x16_to_tmem_async(
            "f"(values[6].x), "f"(values[6].y),
            "f"(values[7].x), "f"(values[7].y),
            "r"(address));
+}
+
+template <typename C, typename Output>
+__device__ __forceinline__ void hao_direct_correct_output_stripe(
+    Output &output, int row_group, float correction
+) {
+    if constexpr (!C::HAO_DIRECT_DENSE_ONLINE_MX) {
+        upstream_correct_output_stripe<C>(output, row_group, correction, false);
+    } else {
+        const float2 scale = {correction, correction};
+        // Issue independent 16-column loads before waiting on either stripe.
+        #pragma unroll
+        for (int col = 0; col < C::Dvo; col += 32) {
+            float2 stripes[2][8];
+            #pragma unroll
+            for (int stripe = 0; stripe < 2; ++stripe) {
+                hao_direct_load_tmem_x16_to_regs<false>(
+                    output.addr + col + 16 * stripe, stripes[stripe]);
+            }
+            tensor_load_wait();
+            #pragma unroll
+            for (int stripe = 0; stripe < 2; ++stripe) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    stripes[stripe][i] = __fmul2_rn(stripes[stripe][i], scale);
+                }
+                hao_direct_restore_regs_x16_to_tmem_async(
+                    output.addr + col + 16 * stripe, stripes[stripe]);
+            }
+        }
+        tensor_store_wait();
+        tensor_after_thread_sync();
+    }
 }
 
 template <typename Scratch>
@@ -9186,10 +9235,11 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
             init_semaphore(score_full[stage], 0, 1);
             init_semaphore(q1_scale_full[stage], 0, 4);
             init_semaphore(output_full[stage], 0, 1);
+            constexpr int correction_arrivals = C::HAO_DIRECT_DENSE_ONLINE_MX ? C::Mb : 4;
             init_semaphore(
-                softmax_corr_full[stage], 0, 4);
+                softmax_corr_full[stage], 0, correction_arrivals);
             init_semaphore(
-                softmax_corr_empty[stage], 0, 4);
+                softmax_corr_empty[stage], 0, correction_arrivals);
             if constexpr (C::HAO_DIRECT_DENOM_CORR_WG) {
                 init_semaphore(nv_denom_loaded[stage], 0, 4);
                 init_semaphore(nv_denom_done[stage], 0, 4);
@@ -12881,12 +12931,17 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                 hao_direct_fp4pv_wait(
                     softmax_corr_full[0],
                     softmax_consumer_phase);
-                if (warp::elect_leader()) {
+                if (C::HAO_DIRECT_DENSE_ONLINE_MX || warp::elect_leader()) {
                     arrive(softmax_corr_empty[0]);
                 }
                 hao_direct_fp4pv_wait(
                     softmax_corr_full[1],
                     softmax_consumer_phase);
+                // The first PV overwrites O. Both stages can release their
+                // first correction slots as soon as their notifications arrive.
+                if constexpr (C::HAO_DIRECT_DENSE_ONLINE_MX) {
+                    arrive(softmax_corr_empty[1]);
+                }
                 softmax_consumer_phase ^= 1;
 
                 #pragma unroll 1
@@ -12907,31 +12962,35 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                         if (should_rescale) {
                             tensor_after_thread_sync();
                             if (stage == 0) {
-                                upstream_correct_output_stripe<C>(
+                                hao_direct_correct_output_stripe<C>(
                                     output0,
                                     row_group,
-                                    correction,
-                                    false);
+                                    correction);
                             } else {
-                                upstream_correct_output_stripe<C>(
+                                hao_direct_correct_output_stripe<C>(
                                     output1,
                                     row_group,
-                                    correction,
-                                    false);
+                                    correction);
                             }
                         }
                         if (warp::elect_leader()) {
                             hao_direct_arrive_rank0<C>(
                                 p_first_o_rescaled[stage]);
-                            arrive(
-                                softmax_corr_empty[1 - stage]);
+                            if constexpr (!C::HAO_DIRECT_DENSE_ONLINE_MX) {
+                                arrive(softmax_corr_empty[1 - stage]);
+                            }
+                        }
+                        if constexpr (C::HAO_DIRECT_DENSE_ONLINE_MX) {
+                            arrive(softmax_corr_empty[stage]);
                         }
                     }
                     softmax_consumer_phase ^= 1;
                 }
 
-                if (warp::elect_leader()) {
-                    arrive(softmax_corr_empty[1]);
+                if constexpr (!C::HAO_DIRECT_DENSE_ONLINE_MX) {
+                    if (warp::elect_leader()) {
+                        arrive(softmax_corr_empty[1]);
+                    }
                 }
             }
 
@@ -12984,7 +13043,9 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                     softmax_consumer_phase);
                 hao_direct_n96_lifecycle_stamp<C>(
                     g, 24 + row_group, 2);
-                if (warp::elect_leader()) {
+                // The next job can publish its first factor here. Its final
+                // row statistics need another empty phase after this epilogue.
+                if (C::HAO_DIRECT_DENSE_ONLINE_MX || warp::elect_leader()) {
                     arrive(softmax_corr_empty[stage]);
                 }
                 hao_direct_fp4pv_wait(
@@ -13205,7 +13266,9 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
     } else {
         warpgroup::decrease_registers<C::EMPTY_REGS>();
     }
-    if constexpr (C::HAO_DIRECT_SM103_GROUP2) {
+    // Warp 0 frees TMEM when its allocator goes out of scope. All correction
+    // warps must finish reading the last job's output before that happens.
+    if constexpr (C::HAO_DIRECT_SM103_GROUP2 || C::HAO_DIRECT_DENSE_ONLINE_MX) {
         tensor_load_wait();
         tensor_store_wait();
         tensor_before_thread_sync();
