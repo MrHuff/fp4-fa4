@@ -13486,7 +13486,8 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                         task.kv_head,
                         C::HAO_DIRECT_MX_ALTERNATE_LSE_STAT
                             ? &lse_sum_smem[0]
-                            : nullptr);
+                            : nullptr,
+                        C::HAO_DIRECT_SHIFTLESS_ROW_STATS ? &softmax_corr_empty[stage] : nullptr);
                 } else {
                     upstream_store_output_row_group_owned_fp8<C>(
                         output1,
@@ -13501,12 +13502,8 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                         task.kv_head,
                         C::HAO_DIRECT_MX_ALTERNATE_LSE_STAT
                             ? &lse_sum_smem[1]
-                            : nullptr);
-                }
-                // The next job may overwrite this stage's statistics once
-                // every consumer has finished reading its current row.
-                if constexpr (C::HAO_DIRECT_SHIFTLESS_ROW_STATS) {
-                    arrive(softmax_corr_empty[stage]);
+                            : nullptr,
+                        C::HAO_DIRECT_SHIFTLESS_ROW_STATS ? &softmax_corr_empty[stage] : nullptr);
                 }
                 if (warp::elect_leader()) {
                     arrive(corr_epi_full[stage]);

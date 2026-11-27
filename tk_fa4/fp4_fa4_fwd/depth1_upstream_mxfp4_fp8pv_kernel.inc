@@ -456,7 +456,8 @@ __device__ __forceinline__ void upstream_store_output_row_group_owned_fp8(
     sv_fl<C::Mb> &row_sum_owned,
     int owned_row_group,
     int kv_head = -1,
-    const sv_fl<C::Mb> *lse_sum_owned = nullptr
+    const sv_fl<C::Mb> *lse_sum_owned = nullptr,
+    semaphore *stats_read = nullptr
 ) {
     constexpr int SUBTILE_COLS = OTile::swizzle_bytes / sizeof(bf16);
     constexpr uint32_t SWIZZLE_MASK = OTile::swizzle_bytes * 8 - 1;
@@ -472,6 +473,10 @@ __device__ __forceinline__ void upstream_store_output_row_group_owned_fp8(
         lse_stat = stats_load(*lse_sum_owned, row);
     }
     const float mx = stats_load(row_max_owned, row);
+    // Each lane owns one row. Release it after reading all of its shared statistics.
+    if (stats_read) {
+        arrive(*stats_read);
+    }
     const bool invalid = !(sum > 0.0f) || !isfinite(sum) ||
                          !isfinite(mx);
     const bool lse_invalid = StableLseLogsum
