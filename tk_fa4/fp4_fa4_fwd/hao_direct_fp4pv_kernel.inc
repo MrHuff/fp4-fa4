@@ -9880,6 +9880,11 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
         C::SOFTMAX_STAGE0_REGS + C::SOFTMAX_REGS +
         correction_group_registers + producer_group_registers <= 512,
         "four warpgroup register quotas must fit the CTA register file");
+    // Two successive K/V tiles expose independent issuer and correction work
+    // in short, ordinary dense loops.
+    constexpr int dense_key_loop_unroll =
+        C::HAO_DIRECT_DENSE_SM103_READER && !C::HAO_DIRECT_GLOBAL_ANCHOR &&
+        C::SEQ_LEN >= 1536 && C::SEQ_LEN < 4096 ? 2 : 1;
     // Give ptxas a warp-uniform role index while keeping the physical warp numbering.
     const int warp_id = use_dense_producer_registers
         ? __shfl_sync(0xffffffffu, int(threadIdx.x) >> 5, 0)
@@ -12030,7 +12035,7 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
             q_consumer_phase ^= 1;
             sfqk_phase ^= 1;
 
-            #pragma unroll 1
+            #pragma unroll (dense_key_loop_unroll)
             for (int n = 0; n + 1 < key_tiles; ++n) {
                 hao_direct_n96_lifecycle_stamp<C>(
                     g, 41, 100 * n + 1);
@@ -13344,7 +13349,7 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
                 }
                 factor_phase ^= 1;
 
-                #pragma unroll 1
+                #pragma unroll (dense_key_loop_unroll)
                 for (int n = 0; n + 1 < key_tiles; ++n) {
                     #pragma unroll
                     for (int stage = 0; stage < 2; ++stage) {
