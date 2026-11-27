@@ -128,6 +128,54 @@ class TestDenseDirectP(unittest.TestCase):
                     self.assertTrue((out == expected).all().item())
                     self.assertTrue((lse.isfinite() if save_lse else lse == 97).all().item())
 
+    def test_shiftless_row_statistics_on_persistent_jobs(self):
+        path = Path(os.environ["DIRECTP_EXTENSION"])
+        ext = load(path, os.getenv("DIRECTP_MODULE", path.name.split(".")[0]))
+        top = ext.read_hao_direct_topology()
+        batch, seq, heads = (top[k] for k in ("batch", "seqlen", "heads"))
+        if not (
+            top["mx_shiftless_softmax"] and not top["causal"]
+            and top["qk_format"] == "nvfp4_e4m3_block16"
+            and top["pv_format"] == "mxfp4_e8m0_block32"
+            and top["dqk"] == top["dvo"] == top["key_tile"] == 128
+            and 512 <= seq <= 4096
+        ):
+            self.skipTest("requires a small dense shiftless D128 build")
+
+        # The two query signs favor different keys and values. A mixed job
+        # must produce the same row as an otherwise identical single-sign run.
+        packed_v = torch.full((seq // 128, 64), 0x77, dtype=torch.uint8, device="cuda")
+        packed_v[:, 32:48] = 0xFF
+        inputs = uniform_native_inputs(top, packed_v.flatten(), k_byte=0x22)
+        keys = inputs[3].view(torch.uint8).view(batch, top["kv_heads"], seq // 128, 128, 64)
+        keys[:, :, :, 64:96] = 0xAA
+        query = inputs[0].view(torch.uint8)
+        negative = (torch.arange(seq, device="cuda") // 256) % 2 == 1
+        out = torch.empty((batch, seq, heads, 128), dtype=torch.bfloat16, device="cuda")
+        lse = torch.empty((batch, heads, 1, seq), dtype=torch.float32, device="cuda")
+        with patch.dict(os.environ, {"TK_FA4_FP4PV_FWD_CONFIG": top["route"]}):
+            references = []
+            for byte in (0x22, 0xAA):
+                query.fill_(byte)
+                ext.forward_hao_direct_fp4pv(*inputs, out, lse, 0, True, True)
+                self.assertTrue(out.isfinite().all().item() and lse.isfinite().all().item())
+                references.append((out.clone(), lse.clone()))
+            (pos_out, pos_lse), (neg_out, neg_lse) = references
+            self.assertFalse(torch.equal(pos_out, neg_out))
+            expected = torch.where(negative.view(1, seq, 1, 1), neg_out, pos_out)
+            expected_lse = torch.where(negative, neg_lse, pos_lse)
+            query.fill_(0x22)
+            query[:, :, negative] = 0xAA
+            for save_lse in (True, False):
+                out.fill_(math.nan)
+                lse.fill_(97)
+                ext.forward_hao_direct_fp4pv(*inputs, out, lse, 0, True, save_lse)
+                self.assertTrue(torch.equal(out, expected))
+                if save_lse:
+                    self.assertTrue(torch.equal(lse, expected_lse))
+                else:
+                    self.assertTrue((lse == 97).all().item())
+
     def test_wan_sampled_anchor_retains_all_four_score_quarters(self):
         path = Path(os.environ["DIRECTP_EXTENSION"])
         ext = load(path, os.getenv("DIRECTP_MODULE", path.name.split(".")[0]))
