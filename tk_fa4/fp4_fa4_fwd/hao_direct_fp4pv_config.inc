@@ -196,6 +196,9 @@ struct hao_direct_arithmetic_base
 #ifndef TK_HAO_DIRECT_DENSE_SHIFTLESS_PRESET
 #define TK_HAO_DIRECT_DENSE_SHIFTLESS_PRESET 0
 #endif
+#ifndef TK_HAO_DIRECT_DENSE_SHARED_P_REGISTERS
+#define TK_HAO_DIRECT_DENSE_SHARED_P_REGISTERS 0
+#endif
 #ifndef TK_HAO_DIRECT_TASK_ORDER
 // 0 keeps the legacy head-fast order; 1 matches HAO's query-block-fast order.
 #define TK_HAO_DIRECT_TASK_ORDER 0

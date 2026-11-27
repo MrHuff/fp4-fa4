@@ -9864,10 +9864,18 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
     constexpr bool use_dense_producer_registers =
         C::PRODUCER_REGS == 48 &&
         (guarded_producer_registers || software_guarded_producer_registers || shiftless_producer_registers);
-    constexpr int producer_group_registers = guarded_producer_registers ? 64 : 48;
+    // The shared-P producer can use 40 registers per thread from correction
+    // while both score readers keep their 160-register allotments.
+    constexpr bool shared_p_registers =
+        TK_HAO_DIRECT_DENSE_SHARED_P_REGISTERS && C::HAO_DIRECT_SHARED_P_LOOKAHEAD &&
+        guarded_producer_registers && use_dense_producer_registers;
+    constexpr int producer_group_registers =
+        shared_p_registers ? 104 : (guarded_producer_registers ? 64 : 48);
+    constexpr int correction_group_registers =
+        shared_p_registers ? 88 : C::CORRECTION_ACTIVE_REGS;
     static_assert(!use_dense_producer_registers ||
         C::SOFTMAX_STAGE0_REGS + C::SOFTMAX_REGS +
-        C::CORRECTION_ACTIVE_REGS + producer_group_registers <= 512,
+        correction_group_registers + producer_group_registers <= 512,
         "four warpgroup register quotas must fit the CTA register file");
     // Give ptxas a warp-uniform role index while keeping the physical warp numbering.
     const int warp_id = use_dense_producer_registers
@@ -12401,7 +12409,7 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
             }
         }
     } else if (warp_id >= 8 && warp_id < 12) {
-        warpgroup::decrease_registers<C::CORRECTION_ACTIVE_REGS>();
+        warpgroup::decrease_registers<correction_group_registers>();
         const int row_group = warp_id - 8;
         int softmax_consumer_phase = 0;
         int output_consumer_phase = 0;

@@ -652,6 +652,10 @@ ifeq ($(GPU),B300)
 HAO_WAIT_HINT ?= 0
 override HAO_FP4PV_SOFTMAX_REGS := 160
 override HAO_FP4PV_CORRECTION_REGS := 128
+ifeq ($(strip $(HAO_FP4PV_SOFTMAX_REGS_OVERRIDE) $(HAO_FP4PV_SOFTMAX_STAGE0_REGS_OVERRIDE) \
+              $(HAO_FP4PV_CORRECTION_REGS_OVERRIDE) $(HAO_FP4PV_PRODUCER_REGS_OVERRIDE)),)
+dense_shared_p_registers := 1
+endif
 endif
 override HAO_QK_SCALE_MODE := 0
 override HAO_PV_SCALE_MODE := 1
@@ -1437,6 +1441,9 @@ endif
 endif
 
 include ../../ThunderKittens/kernels/common.mk
+ifneq ($(dense_shared_p_registers),)
+NVCCFLAGS += -DTK_HAO_DIRECT_DENSE_SHARED_P_REGISTERS=1
+endif
 ifneq ($(dense_shiftless_policy),)
 NVCCFLAGS += -DTK_HAO_DIRECT_DENSE_SHIFTLESS_PRESET=1
 endif
