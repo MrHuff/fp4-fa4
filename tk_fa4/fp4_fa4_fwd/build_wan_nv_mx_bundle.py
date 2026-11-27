@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the Wan NV/MX forward policies with an online row maximum."""
+"""Build the Wan NV/MX forward policies with optional online normalization."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ MODEL_CONFIGS = {
         "model": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
         "heads": 12,
         "guard_layers": "27-29",
+        "anchor_margin_log2": 110,
         "stored_scale_shift_log2": 16,
         "fast_affine_overrides": [
             {
@@ -38,6 +39,7 @@ MODEL_CONFIGS = {
         "model": "Wan-AI/Wan2.1-T2V-14B-Diffusers",
         "heads": 40,
         "guard_layers": "33-34,38-39",
+        "anchor_margin_log2": 112,
         "stored_scale_shift_log2": 14,
         "fast_affine_overrides": [
             {
@@ -63,12 +65,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gpu", default="B200")
     parser.add_argument("--num-sm", type=int, default=152)
     parser.add_argument(
+        "--overflow-guard",
+        type=int,
+        choices=(0, 1),
+        default=1,
+        help=(
+            "Use an online row maximum (1, default, manifest.json) or the original "
+            "shiftless policies (0, manifest-shiftless.json), which can overflow "
+            "on large logits."
+        ),
+    )
+    parser.add_argument(
         "--anchor-margin-log2",
         type=int,
         default=None,
         help=(
-            "Compatibility option (0-126). The online row maximum always "
-            "uses a margin of zero."
+            "Binary-exponent margin for the 128-key sampled anchor when "
+            "--overflow-guard=0 (0-126, default 110 for 1.3B and 112 for 14B). "
+            "Online normalization always uses zero."
         ),
     )
     parser.add_argument(
@@ -136,6 +150,7 @@ def build(
         "HAO_QK_SCALE_MODE=0",
         "HAO_PV_SCALE_MODE=1",
         f"HAO_FP4PV_MX_POLICY={policy}",
+        f"HAO_FP4PV_MX_OVERFLOW_GUARD={args.overflow_guard}",
         "HAO_EXTENSION_SYMBOLIC_BIND=1",
         "NVCC_SPLIT_COMPILE=1",
         *extra,
@@ -200,8 +215,22 @@ def main() -> None:
         if args.stored_scale_shift_log2 is None
         else args.stored_scale_shift_log2
     )
-    guard_module = f"_C_tk_hao_direct_fp4pv_online_kv128_s{scale_shift}_h{heads}"
-    guard_path = output_dir / f"nvmx-online-kv128-s{scale_shift}.so"
+    mode = "online" if args.overflow_guard else "shiftless"
+    margin = 0
+    guard_tag = f"online-kv128-s{scale_shift}"
+    if not args.overflow_guard:
+        margin = (
+            config["anchor_margin_log2"]
+            if args.anchor_margin_log2 is None
+            else args.anchor_margin_log2
+        )
+        if margin + scale_shift > 126:
+            raise ValueError(
+                "sampled anchor margin plus stored-scale shift must be <= 126"
+            )
+        guard_tag = f"shiftless-anchor128-m{margin}-s{scale_shift}"
+    guard_module = f"_C_tk_hao_direct_fp4pv_{guard_tag.replace('-', '_')}_h{heads}"
+    guard_path = output_dir / f"nvmx-{guard_tag}.so"
     build(
         guard_path,
         guard_module,
@@ -211,7 +240,7 @@ def main() -> None:
             "HAO_FP4PV_MX_GLOBAL_ANCHOR32_OVERRIDE=0",
             "HAO_FP4PV_MX_GLOBAL_ANCHOR128_OVERRIDE=1",
             "HAO_FP4PV_MX_MODE23_NATIVE_DENSITY_OVERRIDE=1",
-            "HAO_FP4PV_MX_GLOBAL_ANCHOR_MARGIN_LOG2_OVERRIDE=0",
+            f"HAO_FP4PV_MX_GLOBAL_ANCHOR_MARGIN_LOG2_OVERRIDE={margin}",
             "HAO_FP4PV_MX_STORED_SCALE_SHIFT_LOG2_OVERRIDE="
             f"{scale_shift}",
         ],
@@ -220,8 +249,8 @@ def main() -> None:
 
     manifest_policies: dict[str, object] = {}
     for policy in policies:
-        module = f"_C_tk_hao_direct_fp4pv_online_{policy}_h{heads}"
-        path = output_dir / f"nvmx-online-{policy}.so"
+        module = f"_C_tk_hao_direct_fp4pv_{mode}_{policy}_h{heads}"
+        path = output_dir / f"nvmx-{mode}-{policy}.so"
         policy_overrides = []
         if policy == "fast":
             policy_overrides = [
@@ -235,9 +264,9 @@ def main() -> None:
         if policy == "fast" and args.enable_layer_affine_overrides:
             for affine in config["fast_affine_overrides"]:
                 affine_module = (
-                    f"_C_tk_hao_direct_fp4pv_online_fast_{affine['tag']}_h{heads}"
+                    f"_C_tk_hao_direct_fp4pv_{mode}_fast_{affine['tag']}_h{heads}"
                 )
-                affine_path = output_dir / f"nvmx-online-fast-{affine['tag']}.so"
+                affine_path = output_dir / f"nvmx-{mode}-fast-{affine['tag']}.so"
                 build(
                     affine_path,
                     affine_module,
@@ -279,11 +308,16 @@ def main() -> None:
         "model": config["model"],
         "shape": {"batch": 1, "seqlen": 7680, "heads": heads, "dim": 128},
         "formats": {"qk": "nvfp4", "pv": "mxfp4"},
-        "softmax": "online row maximum over all keys",
+        "overflow_guard": bool(args.overflow_guard),
+        "softmax": (
+            "online row maximum over all keys"
+            if args.overflow_guard
+            else "shiftless, with a sampled anchor on selected routes"
+        ),
         "guard_layers": config["guard_layers"],
         "qk_guard": {
             "samples": 128,
-            "margin_log2": 0,
+            "margin_log2": margin,
             "stored_scale_shift_log2": scale_shift,
         },
         "fast_affine_code_map": {
@@ -309,7 +343,9 @@ def main() -> None:
         },
         "policies": manifest_policies,
     }
-    manifest_path = output_dir / "manifest.json"
+    manifest_path = output_dir / (
+        "manifest.json" if args.overflow_guard else "manifest-shiftless.json"
+    )
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print(manifest_path)
 

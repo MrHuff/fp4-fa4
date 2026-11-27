@@ -1,8 +1,9 @@
 GPU := B200
 SRC := hao_direct_fp4pv_candidate.cu
 EXT_SUFFIX := $(shell python3 -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")
-OUT ?= /tmp/_C_tk_hao_direct_fp4pv$(EXT_SUFFIX)
-MODULE ?= _C_tk_hao_direct_fp4pv
+default_module = _C_tk_hao_direct_fp4pv$(if $(dense_shiftless_policy),_shiftless)
+OUT ?= /tmp/$(default_module)$(EXT_SUFFIX)
+MODULE ?= $(default_module)
 CONFIG := pytorch
 NVCC_THREADS ?= 2
 # Multiple policy-specialized extensions export the same C++ helper symbols.
@@ -13,7 +14,7 @@ HAO_EXTENSION_SYMBOLIC_BIND ?= 1
 # coefficient-specialized extensions are loaded together, -Bsymbolic isolates
 # host helpers but cannot distinguish identical device template names.  Give
 # routed policies a unique config type without changing their generated math.
-HAO_KERNEL_SYMBOL_TAG ?=
+HAO_KERNEL_SYMBOL_TAG ?= $(if $(dense_shiftless_policy),$(MODULE))
 # A single device-code partition gives ptxas enough whole-kernel visibility
 # to hoist constants in the long S4096+ pipeline. S1024/S2048 release builds
 # should override this with NVCC_SPLIT_COMPILE=2.
@@ -93,6 +94,9 @@ HAO_FP4PV_NV_POLICY ?= custom
 # Use the fastest production NV-QK/MX-PV route unless a diagnostic or
 # higher-accuracy policy is requested explicitly.
 HAO_FP4PV_MX_POLICY ?= fast
+# Dense D128 fast/balanced/accurate: 1 selects online normalization, 0 the
+# released shiftless policy. This is a build-time choice.
+HAO_FP4PV_MX_OVERFLOW_GUARD ?= 1
 HAO_FP4PV_NV_POLICY_ID ?= 0
 HAO_FP4PV_LOG2_QUANT ?= 1
 HAO_FP4PV_NV_SHIFTLESS_SOFTMAX ?= 0
@@ -626,13 +630,20 @@ endif
 # scale even with sampled K/V first. Use the online row-max reader and its
 # matching PV and denominator rescale. Other kernel topologies have separate
 # synchronization and scale-publication contracts.
-dense_online_policy :=
+dense_mx_policy :=
 ifeq ($(HAO_CAUSAL)/$(HAO_HEAD_DIM),0/128)
 ifeq ($(filter 1,$(HAO_FP4PV_TWO_RESIDENT_D128) $(HAO_FP4PV_N96_DUAL_QUERY) \
                  $(HAO_FP4PV_DOUBLE_SCORE_SINGLE_QUERY) $(HAO_FP4PV_SM103_GROUP2) \
                  $(HAO_FP4PV_SM103_N256) $(HAO_FP4PV_SPARSE_PV)),)
-dense_online_policy := $(filter fast balanced accurate,$(HAO_FP4PV_MX_POLICY))
+dense_mx_policy := $(filter fast balanced accurate,$(HAO_FP4PV_MX_POLICY))
 endif
+endif
+ifeq ($(HAO_FP4PV_MX_OVERFLOW_GUARD),1)
+dense_online_policy := $(dense_mx_policy)
+else ifeq ($(HAO_FP4PV_MX_OVERFLOW_GUARD),0)
+dense_shiftless_policy := $(dense_mx_policy)
+else
+$(error HAO_FP4PV_MX_OVERFLOW_GUARD must be 0 or 1)
 endif
 
 ifneq ($(dense_online_policy),)
@@ -1419,6 +1430,9 @@ endif
 endif
 
 include ../../ThunderKittens/kernels/common.mk
+ifneq ($(dense_shiftless_policy),)
+NVCCFLAGS += -DTK_HAO_DIRECT_DENSE_SHIFTLESS_PRESET=1
+endif
 ifeq ($(HAO_EXTENSION_SYMBOLIC_BIND),1)
 NVCCFLAGS += -Xlinker=-Bsymbolic
 endif

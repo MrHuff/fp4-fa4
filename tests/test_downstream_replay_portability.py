@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -257,6 +258,54 @@ def test_wan_policy_extensions_are_relative_and_authenticated(tmp_path: Path) ->
     extension.write_bytes(b"mutated")
     with pytest.raises(ValueError, match="identity mismatch|SHA256 mismatch"):
         wan_evaluator.authenticate_policy_extension(manifest, record, "base")
+
+
+def test_wan_overflow_guard_builds_distinct_reusable_bundles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    builds: list[dict[str, str]] = []
+
+    def fake_make(command: list[str], *, cwd: Path, check: bool) -> None:
+        defines = dict(item.split("=", 1) for item in command if "=" in item)
+        builds.append(defines)
+        Path(defines["OUT"]).write_bytes(defines["MODULE"].encode())
+
+    monkeypatch.setattr(wan_builder.subprocess, "run", fake_make)
+    argv = [
+        "build_wan_nv_mx_bundle.py", "--model", "14b", "--output-dir", str(tmp_path),
+        "--enable-layer-affine-overrides", "--skip-existing",
+    ]
+    guarded_manifest = tmp_path / "manifest.json"
+    for flags, enabled, margin, name in (
+        ([], True, 0, "manifest.json"),
+        (["--overflow-guard", "0"], False, 112, "manifest-shiftless.json"),
+    ):
+        monkeypatch.setattr(sys, "argv", [*argv, *flags])
+        builds.clear()
+        wan_builder.main()
+        assert len(builds) == 4  # fast, accurate, fast layer override, 128-key anchor
+        assert {b["HAO_FP4PV_MX_OVERFLOW_GUARD"] for b in builds} == {str(int(enabled))}
+        anchor = next(b for b in builds if b["HAO_FP4PV_MX_POLICY"] == "balanced")
+        assert anchor["HAO_FP4PV_MX_GLOBAL_ANCHOR_MARGIN_LOG2_OVERRIDE"] == str(margin)
+        manifest = json.loads((tmp_path / name).read_text())
+        assert manifest["overflow_guard"] is enabled
+        assert manifest["qk_guard"]["margin_log2"] == margin
+        assert manifest["policies"]["fast"]["base"]["path"] == (
+            "nvmx-online-fast.so" if enabled else "nvmx-shiftless-fast.so"
+        )
+        assert json.loads(guarded_manifest.read_text())["overflow_guard"] is True
+        builds.clear()
+        wan_builder.main()
+        assert not builds
+
+    monkeypatch.setattr(
+        sys, "argv", [*argv, "--overflow-guard", "0", "--anchor-margin-log2", "100"]
+    )
+    wan_builder.main()
+    assert len(builds) == 1
+    assert Path(builds[0]["OUT"]).name == "nvmx-shiftless-anchor128-m100-s14.so"
+    assert builds[0]["HAO_FP4PV_MX_GLOBAL_ANCHOR_MARGIN_LOG2_OVERRIDE"] == "100"
 
 
 def test_wan_policy_receipt_contains_identities_not_local_paths(

@@ -61,11 +61,10 @@ the negative results can be audited; they are not alternative entry points.
 
 ### Rerunning dense Direct-P
 
-Rebuild the extension for each comparison shape. The dense D128 `fast`,
-`balanced`, and `accurate` policies check every key tile and rescale both
-the accumulated PV and the row sum when the maximum increases. Existing
-packed-input and output layouts apply. With the CUDA/PyTorch build environment
-active, this B300 example builds and tests a two-tile input.
+Rebuild the extension for each comparison shape. By default, dense D128
+`fast`, `balanced`, and `accurate` use an online row maximum to protect
+the accumulated PV and row sum from overflow. With the CUDA/PyTorch build
+environment active, this B300 example builds and tests a two-tile input.
 
 ```bash
 git submodule update --init ThunderKittens
@@ -76,9 +75,18 @@ DIRECTP_EXTENSION=/tmp/directp_fast.so \
   python3 -m unittest discover -s tests -p test_direct_p_dense_forward.py -v
 ```
 
+For an original-speed comparison, pass `HAO_FP4PV_MX_OVERFLOW_GUARD=0`
+to the same Make command. This compiles the original shiftless policy, which
+can produce non-finite outputs on large logits. The default is `1`. Use
+`make -B` when reusing an explicit `OUT` path. For side-by-side runs, give
+each build its own `MODULE` and `OUT`, or use the distinct default names.
+The loaded extension reports the active mode in
+`read_hao_direct_topology()["mx_overflow_guard"]`.
+
 For captured calls, use the harness's batch, truncated sequence length, head
-count, and policy flags. `read_hao_direct_topology()["mx_shiftless_softmax"]`
-returns `False` for the rebuilt dense policies.
+count, and policy. The Wan bundle builder accepts `--overflow-guard 0`
+and writes `manifest-shiftless.json`. Its default guarded build writes
+`manifest.json`.
 
 ## Quick verification
 

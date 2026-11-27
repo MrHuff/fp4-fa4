@@ -6,8 +6,9 @@ DIRECTP_EXTENSION=/path/to/extension.so DIRECTP_MODULE=module_name \
 
 import math
 import os
-from pathlib import Path
+import subprocess
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import torch
@@ -18,6 +19,29 @@ from tk_fa4.fp4_fa4_fwd.hao_direct_fp4pv_benchmark import (
     prepare_native_inputs,
     quantize_mxfp4_v_effective_max,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipUnless(
+    (ROOT / "ThunderKittens/kernels/common.mk").is_file(),
+    "initialize ThunderKittens to inspect the native build",
+)
+class TestDenseGuardBuild(unittest.TestCase):
+    def test_native_policy_switch(self):
+        for guard in (0, 1):
+            with self.subTest(guard=guard):
+                command = subprocess.check_output(
+                    [
+                        "make", "-sBn", "-f", "Makefile.hao_direct_fp4pv",
+                        "CONFIG=standalone", "GPU=B300", "HAO_CAUSAL=0", "HAO_HEAD_DIM=128",
+                        "HAO_FP4PV_MX_POLICY=fast", f"HAO_FP4PV_MX_OVERFLOW_GUARD={guard}",
+                    ],
+                    cwd=ROOT / "tk_fa4/fp4_fa4_fwd",
+                    text=True,
+                ).split()
+                self.assertIn(f"-DTK_HAO_DIRECT_FP4PV_MX_SHIFTLESS_SOFTMAX={1 - guard}", command)
+                self.assertIn(f"-DTK_HAO_DIRECT_FP4PV_MX_SHIFTLESS_CORR_BYPASS={1 - guard}", command)
 
 
 def pack_qk(rows, batch, heads, dim):

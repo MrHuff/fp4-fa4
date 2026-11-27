@@ -46,7 +46,7 @@ E4M3 V view for backward; the experimental attempts to consume MXFP4 V
 directly are listed separately below.
 
 For current dense D128 comparisons, the root
-`tk_fa4/fp4_fa4_fwd/Makefile.hao_direct_fp4pv` builds Direct-P with online
+`tk_fa4/fp4_fa4_fwd/Makefile.hao_direct_fp4pv` defaults to Direct-P with online
 normalization. The [GPU regression](../tests/test_direct_p_dense_forward.py)
 checks the output and saved LSE against FP32.
 

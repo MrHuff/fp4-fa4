@@ -554,6 +554,7 @@ pybind11::dict read_hao_direct_topology() {
         hao_direct_config::HAO_DIRECT_MX_STAGE1_AFFINE_MASK;
     out["mx_shiftless_softmax"] =
         hao_direct_config::HAO_DIRECT_MX_SHIFTLESS_SOFTMAX;
+    out["mx_overflow_guard"] = hao_direct_config::HAO_DIRECT_DENSE_ONLINE_MX;
     out["nv_shiftless_softmax"] =
         hao_direct_config::HAO_DIRECT_NV_SHIFTLESS_SOFTMAX;
     out["nv_shiftless_scale_lift"] =
@@ -1077,7 +1078,7 @@ void dispatch_hao_direct_fp4pv_impl(
             return clusters * C::CLUSTER_SIZE;
         }
         constexpr int grid = std::min(C::LOGICAL_JOBS, C::PHYSICAL_GRID_CAP);
-        if constexpr (C::HAO_DIRECT_DENSE_ONLINE_MX &&
+        if constexpr ((C::HAO_DIRECT_DENSE_ONLINE_MX || TK_HAO_DIRECT_DENSE_SHIFTLESS_PRESET) &&
                       !C::HAO_DIRECT_SM103_GROUP2 && !C::HAO_DIRECT_TWO_RESIDENT_D128 &&
                       TK_HAO_DIRECT_PHYSICAL_GRID_CAP == 0 && grid > 1) {
             // An excess persistent CTA waits a full wave before starting its jobs.
