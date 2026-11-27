@@ -79,13 +79,16 @@ To exercise the long-sequence B300 path, rebuild with
 `HAO_SEQ_LEN=49152 HAO_HEADS=2 HAO_PHYSICAL_GRID_CAP=1` and run the same tests.
 This makes one CTA reuse the query buffers and checks scale changes during CUDA graph replay.
 
-For an original-speed comparison, pass `HAO_FP4PV_MX_OVERFLOW_GUARD=0`
-to the same Make command. This compiles the original shiftless policy, which
-can produce non-finite outputs on large logits. The default is `1`. Use
+To time the shiftless policy, pass `HAO_FP4PV_MX_OVERFLOW_GUARD=0` to the
+same Make command. This policy can produce non-finite outputs on large logits.
+The default is `1`. Use
 `make -B` when reusing an explicit `OUT` path. For side-by-side runs, give
 each build its own `MODULE` and `OUT`, or use the distinct default names.
 The loaded extension reports the active mode in
-`read_hao_direct_topology()["mx_overflow_guard"]`.
+`read_hao_direct_topology()["mx_overflow_guard"]`. Use commit `b15a85e` to
+replay the November bug report at its reported revision. The current shiftless
+build includes a fix for reading scores in the 128-key Wan anchor. Run each
+revision in a fresh Python process when its bundle uses the same module names.
 
 For captured calls, use the harness's batch, truncated sequence length, head
 count, and policy. The Wan bundle builder accepts `--overflow-guard 0`
