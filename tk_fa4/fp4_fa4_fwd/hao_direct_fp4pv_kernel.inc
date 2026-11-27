@@ -9866,9 +9866,11 @@ __global__ void kernel_fp4pv_hao_direct_fp4pv(
         C::PRODUCER_REGS == 48 &&
         (guarded_producer_registers || software_guarded_producer_registers || shiftless_producer_registers);
     // The shared-P producer can use 40 registers per thread from correction
-    // while both score readers keep their 160-register allotments.
+    // while both score readers keep their 160-register allotments. The
+    // longer strict-only schedules use those registers in correction.
     constexpr bool shared_p_registers =
         TK_HAO_DIRECT_DENSE_SHARED_P_REGISTERS && C::HAO_DIRECT_SHARED_P_LOOKAHEAD &&
+        (C::SEQ_LEN <= 16384 || C::HAO_DIRECT_CHECK_DENSE_QK_SCALES) &&
         guarded_producer_registers && use_dense_producer_registers;
     constexpr int producer_group_registers =
         shared_p_registers ? 104 : (guarded_producer_registers ? 64 : 48);
