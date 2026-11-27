@@ -3998,23 +3998,14 @@
 
             constexpr uint32_t OnlineAffineMask =
                 C::HAO_DIRECT_DENSE_ONLINE_MX ? StageAffineMask : 0;
-            constexpr bool DeferredDenseMass = ExactDenseScan &&
-                C::HAO_DIRECT_MX_LOG2_QUANT && C::HAO_DIRECT_MX_QUANTIZED_DENOM &&
-                C::HAO_DIRECT_MX_SCALE_SELECT == 1 && C::HAO_DIRECT_MX_P_EFFECTIVE_MAX == 6 &&
-                C::HAO_DIRECT_MX_STORED_SCALE_SHIFT_LOG2 > 0 &&
-                C::HAO_DIRECT_MX_FIXED_ANCHOR_LOG2 == 0 && C::HAO_DIRECT_MX_PAIR_SCALE_REUSE == 0 &&
-                C::HAO_DIRECT_MX_DENOM_DECODE_MODE == 1 && C::HAO_DIRECT_MX_DENOM_WORDS == 4 &&
-                C::HAO_DIRECT_MX_LOCAL_DENOM_PIPELINE == 0 && !C::HAO_DIRECT_DENOM_CORR_WG &&
-                !C::HAO_DIRECT_EARLY_P && !C::HAO_DIRECT_MX_DENOM_EARLY_SMEM &&
-                !C::HAO_DIRECT_ROWMAX_PACK_CEILING && !C::HAO_DIRECT_FAKE_DENOM_CEILING &&
-                !C::HAO_DIRECT_MX_SKIP_ZERO_SCALE_MASK && !C::HAO_DIRECT_MX_DUAL_LSE_DENOM &&
-                !C::HAO_DIRECT_MX_LOG_LUT && !C::HAO_DIRECT_MX_DIRECT_LOG_CODE;
+            constexpr bool DeferredDenseMass = ExactDenseScan && C::HAO_DIRECT_DENSE_DENOM_CONFIG;
             constexpr bool GroupStores = DeferredDenseMass && C::HAO_DIRECT_DENSE_GROUP_P_STORES;
             hao_direct_dense_denom_quarter denom[4];
             auto pack_quarter = [&]<int Quarter>(score_quarter_regs &values, float group_max) {
                 constexpr bool Affine = (OnlineAffineMask & (1u << Quarter)) != 0;
                 if constexpr (DeferredDenseMass) {
-                    return hao_direct_transform_pack_mxfp4_quarter_log2<Quarter, C, Affine>(
+                    using ScaleConfig = std::conditional_t<FiniteScale, hao_direct_finite_p_scale_config<C>, C>;
+                    return hao_direct_transform_pack_mxfp4_quarter_log2<Quarter, ScaleConfig, Affine>(
                         p_owned, p_scale_owned, reader_warp, values, row_max, scale_log2,
                         group_max, &denom[Quarter]);
                 } else {

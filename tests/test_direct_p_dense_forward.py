@@ -5,6 +5,7 @@ DIRECTP_EXTENSION=/path/to/extension.so DIRECTP_MODULE=module_name \
 
 With HAO_SEQ_LEN=1024, HAO_HEADS=2, and HAO_PHYSICAL_GRID_CAP=1, a single
 CTA processes eight jobs. This exercises stage reuse and the last job's TMEM lifetime.
+The B300 fast build at HAO_SEQ_LEN=32768 also tests scale changes during CUDA graph replay.
 """
 
 import math
@@ -61,6 +62,64 @@ def pack_qk(rows, batch, heads, dim):
     os.getenv("DIRECTP_EXTENSION"), "set DIRECTP_EXTENSION to run the GPU kernel"
 )
 class TestDenseDirectP(unittest.TestCase):
+    def test_scale_changes_in_cuda_graph(self):
+        path = Path(os.environ["DIRECTP_EXTENSION"])
+        ext = load(path, os.getenv("DIRECTP_MODULE", path.name.split(".")[0]))
+        top = ext.read_hao_direct_topology()
+        if not top.get("mx_qk_scale_scan"):
+            self.skipTest("requires the dense Q/K scale scan")
+
+        batch, seq, heads, kv_heads, dim = (
+            top[key] for key in ("batch", "seqlen", "heads", "kv_heads", "dqk")
+        )
+        generator = torch.Generator(device="cuda").manual_seed(42)
+
+        def payload(shape):
+            packed = torch.randint(
+                256, shape, dtype=torch.uint8, device="cuda", generator=generator
+            )
+            return packed.view(torch.float4_e2m1fn_x2)
+
+        def scales(shape, code):
+            return torch.full(shape, code, dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+
+        q = payload((batch, heads, seq, dim // 2))
+        k = payload((batch, kv_heads, seq, dim // 2))
+        v = payload((batch, kv_heads, dim, seq // 2))
+        tiles = seq // 128
+        scale_rows = 1 if top["nv_qk_compact_folded_scales"] else dim // 64
+        qs = scales((batch, tiles, heads * scale_rows, 512), 0x38)
+        ks = scales((batch, 2 * tiles, kv_heads * scale_rows, 512), 0x38)
+        vs = scales((batch, tiles, kv_heads, 512), 127)
+        q_global = torch.full((batch, heads), 256.0, device="cuda", dtype=torch.float32)
+        k_global = torch.ones((batch, kv_heads), device="cuda", dtype=torch.float32)
+        # Reversing both signs preserves the QK product and exercises the general selector.
+        q_negative, k_negative = -q_global, -k_global
+        out = torch.empty((batch, seq, heads, dim), dtype=torch.bfloat16, device="cuda")
+        lse = torch.empty((batch, heads, 1, seq), dtype=torch.float32, device="cuda")
+        reference, reference_lse = torch.empty_like(out), torch.empty_like(lse)
+
+        def forward(q_scale, k_scale, output, logsumexp):
+            ext.forward_hao_direct_fp4pv(
+                q, qs, q_scale, k, ks, k_scale, v, vs, output, logsumexp, 0, True, True
+            )
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        route = {"TK_FA4_FP4PV_FWD_CONFIG": top["route"]}
+        with patch.dict(os.environ, route), torch.cuda.stream(stream):
+            forward(q_global, k_global, out, lse)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                forward(q_global, k_global, out, lse)
+            for code in (0x38, 0x7F, 0x38, 0x80, 0xFF, 0x38):
+                with self.subTest(local_scale=code):
+                    ks.view(torch.uint8)[..., ::47].fill_(code)
+                    graph.replay()
+                    forward(q_negative, k_negative, reference, reference_lse)
+                    self.assertTrue(torch.equal(out.view(torch.uint8), reference.view(torch.uint8)))
+                    self.assertTrue(torch.equal(lse.view(torch.uint8), reference_lse.view(torch.uint8)))
+
     def test_output_and_lse(self):
         path = Path(os.environ["DIRECTP_EXTENSION"])
         ext = load(path, os.getenv("DIRECTP_MODULE", path.name.split(".")[0]))

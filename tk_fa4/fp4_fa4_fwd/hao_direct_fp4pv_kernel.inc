@@ -439,7 +439,49 @@ struct globals_fp4pv_hao_direct {
     // Optional compact forward-to-backward handoff in query-contiguous
     // [batch, head, key_tile, query_row] order.
     uint32_t *p_scale_output = nullptr;
+    const uint32_t *dense_qk_scale_flags = nullptr;
 };
+
+static constexpr int HaoDirectScaleScanBlocks = 128;
+
+// NVFP4 uses unsigned E4M3 block scales. The tensor-core encoding reserves
+// 0x7f for NaN and requires a zero high bit. If all bytes are below 0x80,
+// adding one cannot carry between bytes and identifies exactly 0x7f.
+__device__ __forceinline__ uint32_t hao_direct_invalid_ue4m3_bytes(uint32_t bits) {
+    return (bits | (bits + 0x01010101u)) & 0x80808080u;
+}
+
+template <int Blocks>
+__global__ void hao_direct_check_dense_qk_scales(
+    const uint4 *q, size_t q_words, const uint4 *k, size_t k_words,
+    const float *q_global, size_t q_heads, const float *k_global, size_t k_heads,
+    uint32_t *block_flags
+) {
+    const size_t start = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(Blocks) * blockDim.x;
+    uint32_t bad = 0;
+    auto scan_local = [&](const uint4 *src, size_t size) {
+        for (size_t i = start; i < size; i += stride) {
+            const uint4 v = src[i];
+            bad |= hao_direct_invalid_ue4m3_bytes(v.x) | hao_direct_invalid_ue4m3_bytes(v.y) |
+                   hao_direct_invalid_ue4m3_bytes(v.z) | hao_direct_invalid_ue4m3_bytes(v.w);
+        }
+    };
+    auto scan_global = [&](const float *src, size_t size) {
+        for (size_t i = start; i < size; i += stride) {
+            // Two values in this interval give a finite nonnegative combined
+            // QK decode at D128. All other scalars use the ordinary selector.
+            const float v = src[i];
+            bad |= !(v >= 0.f && v <= 0x1p60f);
+        }
+    };
+    scan_local(q, q_words);
+    scan_local(k, k_words);
+    scan_global(q_global, q_heads);
+    scan_global(k_global, k_heads);
+    const int block_bad = __syncthreads_or(bad != 0);
+    if (threadIdx.x == 0) block_flags[blockIdx.x] = block_bad;
+}
 
 template <typename C>
 __device__ __forceinline__ float qk_scale_log2(
@@ -6653,6 +6695,11 @@ __device__ __forceinline__ void hao_direct_store_dense_p_row(
     hao_direct_restore_regs_x16_to_tmem_async(p.addr, packed);
 }
 
+template <typename C>
+struct hao_direct_finite_p_scale_config : C {
+    static constexpr bool HAO_DIRECT_FINITE_P_SCALE = true;
+};
+
 struct hao_direct_dense_mx_scale {
     int stored;
     float exponent;
@@ -6675,10 +6722,10 @@ hao_direct_select_dense_mx_scale(float group_max) {
     asm("cvt.rmi.sat.s8.f32 %0, %1;" : "=r"(exponent) : "f"(shifted));
     // A saturated positive s32 would wrap on adding 127. Both conversion
     // widths map NaN to zero, which yields the normal exponent-zero code.
-    if (shifted >= 0x1p31f) {
-        exponent = -127;
+    if constexpr (!C::HAO_DIRECT_FINITE_P_SCALE) {
+        if (shifted >= 0x1p31f) exponent = -127;
     }
-    const bool valid = exponent >= -126;
+    const bool valid = C::HAO_DIRECT_FINITE_P_SCALE || exponent >= -126;
     const int working_exponent = max(exponent, Shift + 1 - 127);
     return {working_exponent + (127 - Shift), float(working_exponent), valid};
 }
@@ -8057,7 +8104,11 @@ hao_direct_transform_pack_mxfp4_quarter_log2(
             e8m0 = exact_e8m0;
         }
 
-        if constexpr (C::HAO_DIRECT_MX_SKIP_ZERO_SCALE_MASK) {
+        // With finite QK and nonnegative scaling, the centered score times
+        // the decode is below -126 in every lane of an invalid quarter. The
+        // clamped working scale gives a log bias below 121. Both native
+        // exp2 and the qualified affine map therefore round to positive zero.
+        if constexpr (C::HAO_DIRECT_MX_SKIP_ZERO_SCALE_MASK || C::HAO_DIRECT_FINITE_P_SCALE) {
             // The E8M0 scale determines whether this payload contributes.
         } else if constexpr (C::HAO_DIRECT_MX_SCALE_SELECT == 0) {
             if (e8m0 == 0) {
@@ -8921,13 +8972,20 @@ hao_direct_publish_d4all_p_scale_word(
         fp4pv_load_mxfp4_scale_word_swizzled(p_scale, row);
 }
 
-template <typename C>
+template <typename C, bool FiniteScale = false>
 __cluster_dims__(C::CLUSTER_SIZE, 1, 1)
 __launch_bounds__(
     512,
     TK_HAO_DIRECT_FP4PV_TWO_RESIDENT_D128 ? 2 : 1)
 __global__ void kernel_fp4pv_hao_direct_fp4pv(
     const __grid_constant__ globals_fp4pv_hao_direct<C> g) {
+    if constexpr (C::HAO_DIRECT_CHECK_DENSE_QK_SCALES) {
+        // Both entry points read the preceding same-stream scan. Every CTA
+        // agrees on which entry point performs the complete attention pass.
+        static_assert(HaoDirectScaleScanBlocks <= C::NUM_THREADS);
+        const bool bad = threadIdx.x < HaoDirectScaleScanBlocks && g.dense_qk_scale_flags[threadIdx.x];
+        if ((!__syncthreads_or(bad)) != FiniteScale) return;
+    }
     static_assert(C::HAO_DIRECT_PIPELINE);
     static_assert(C::NUM_THREADS == 512);
     static_assert(C::NUM_WARPS == 16);

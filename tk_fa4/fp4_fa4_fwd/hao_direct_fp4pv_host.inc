@@ -555,6 +555,7 @@ pybind11::dict read_hao_direct_topology() {
     out["mx_shiftless_softmax"] =
         hao_direct_config::HAO_DIRECT_MX_SHIFTLESS_SOFTMAX;
     out["mx_overflow_guard"] = hao_direct_config::HAO_DIRECT_DENSE_ONLINE_MX;
+    out["mx_qk_scale_scan"] = hao_direct_config::HAO_DIRECT_CHECK_DENSE_QK_SCALES;
     out["nv_shiftless_softmax"] =
         hao_direct_config::HAO_DIRECT_NV_SHIFTLESS_SOFTMAX;
     out["nv_shiftless_scale_lift"] =
@@ -1067,6 +1068,19 @@ void dispatch_hao_direct_fp4pv_impl(
     }
 #endif
 
+    at::Tensor dense_scale_flags;
+    if constexpr (C::HAO_DIRECT_CHECK_DENSE_QK_SCALES) {
+        dense_scale_flags = at::empty({HaoDirectScaleScanBlocks}, Q_sc.options().dtype(at::kInt));
+        auto *flags = static_cast<uint32_t *>(dense_scale_flags.data_ptr());
+        g.dense_qk_scale_flags = flags;
+        // The prepared E4M3fn tensors end in blocks of 512 bytes.
+        hao_direct_check_dense_qk_scales<HaoDirectScaleScanBlocks>
+            <<<HaoDirectScaleScanBlocks, 256, 0, stream>>>(
+                static_cast<const uint4 *>(Q_sc.data_ptr()), Q_sc.numel() / sizeof(uint4),
+                static_cast<const uint4 *>(K_sc.data_ptr()), K_sc.numel() / sizeof(uint4),
+                Q_sg.data_ptr<float>(), Q_sg.numel(), K_sg.data_ptr<float>(), K_sg.numel(), flags);
+        CUDACHECK(cudaGetLastError());
+    }
     const int physical_grid = [&] {
         if constexpr (C::HAO_DIRECT_SM103_GROUP2) {
             const int cluster_cap =
@@ -1104,6 +1118,11 @@ void dispatch_hao_direct_fp4pv_impl(
             kernel_fp4pv_hao_direct_fp4pv<C>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             DYNAMIC_SMEM));
+        if constexpr (C::HAO_DIRECT_CHECK_DENSE_QK_SCALES) {
+            CUDACHECK(cudaFuncSetAttribute(
+                kernel_fp4pv_hao_direct_fp4pv<C, true>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, DYNAMIC_SMEM));
+        }
     };
 #if TK_HAO_DIRECT_FIXED_ROUTE_FASTPATH
     if (hao_direct_fp4pv_initialized_device != device) {
@@ -1137,6 +1156,10 @@ void dispatch_hao_direct_fp4pv_impl(
             kernel_fp4pv_hao_direct_fp4pv<C>,
             g));
     } else {
+        if constexpr (C::HAO_DIRECT_CHECK_DENSE_QK_SCALES) {
+            kernel_fp4pv_hao_direct_fp4pv<C, true>
+                <<<dim3(physical_grid), dim3(C::NUM_THREADS), DYNAMIC_SMEM, stream>>>(g);
+        }
         kernel_fp4pv_hao_direct_fp4pv<C>
             <<<dim3(physical_grid),
                dim3(C::NUM_THREADS),

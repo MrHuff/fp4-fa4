@@ -2220,6 +2220,32 @@ struct config_fp4pv_hao_direct
     static constexpr bool HAO_DIRECT_DENSE_GROUP_P_STORES =
         HAO_DIRECT_DENSE_COMBINED_P && !HAO_DIRECT_MX_EARLY_DIRECT_SCALE &&
         !HAO_DIRECT_MX_DIRECT_SCALE_SCRATCH;
+    static constexpr bool HAO_DIRECT_DENSE_DENOM_CONFIG =
+        HAO_DIRECT_MX_LOG2_QUANT && HAO_DIRECT_MX_QUANTIZED_DENOM &&
+        HAO_DIRECT_MX_SCALE_SELECT == 1 && HAO_DIRECT_MX_P_EFFECTIVE_MAX == 6 &&
+        HAO_DIRECT_MX_STORED_SCALE_SHIFT_LOG2 > 0 &&
+        HAO_DIRECT_MX_FIXED_ANCHOR_LOG2 == 0 && HAO_DIRECT_MX_PAIR_SCALE_REUSE == 0 &&
+        HAO_DIRECT_MX_DENOM_DECODE_MODE == 1 && HAO_DIRECT_MX_DENOM_WORDS == 4 &&
+        HAO_DIRECT_MX_LOCAL_DENOM_PIPELINE == 0 && !HAO_DIRECT_DENOM_CORR_WG &&
+        !HAO_DIRECT_EARLY_P && !HAO_DIRECT_MX_DENOM_EARLY_SMEM &&
+        !HAO_DIRECT_ROWMAX_PACK_CEILING && !HAO_DIRECT_FAKE_DENOM_CEILING &&
+        !HAO_DIRECT_MX_SKIP_ZERO_SCALE_MASK && !HAO_DIRECT_MX_DUAL_LSE_DENOM &&
+        !HAO_DIRECT_MX_LOG_LUT && !HAO_DIRECT_MX_DIRECT_LOG_CODE;
+    // Screen local scale bytes once when a long online launch can use the
+    // certified affine/native pack. The shift leaves a strict margin below
+    // E2M1's first positive rounding boundary, including at either affine limit.
+    static constexpr bool HAO_DIRECT_CHECK_DENSE_QK_SCALES =
+        HAO_DIRECT_DENSE_GROUP_P_STORES && HAO_DIRECT_DENSE_DENOM_CONFIG &&
+        HAO_DIRECT_SM103_LDRED && !HAO_DIRECT_GLOBAL_ANCHOR && SEQ_LEN >= 32768 &&
+        HAO_DIRECT_MX_PAIR_LOAD_SCAN && HAO_DIRECT_MX_MAX_SAMPLE_STRIDE == 1 &&
+        HAO_DIRECT_SM103_LDRED_STAGE0_MASK == 15 && HAO_DIRECT_SM103_LDRED_STAGE1_MASK == 15 &&
+        HAO_DIRECT_MX_MAX_SAMPLE_BIAS_X2 == 0 && HAO_DIRECT_MX_STORED_SCALE_SHIFT_LOG2 >= 8 &&
+        HAO_DIRECT_MX_PWL_RELU_PACK && (HAO_DIRECT_STAGE0_AFFINE_MASK & 14u) == 14u &&
+        (HAO_DIRECT_STAGE1_AFFINE_MASK & 14u) == 14u &&
+        HAO_DIRECT_MX_AFFINE_A >= 1.f && HAO_DIRECT_MX_AFFINE_A <= 2.f &&
+        HAO_DIRECT_MX_AFFINE_B >= 0.f && HAO_DIRECT_MX_AFFINE_B <= 2.f;
+    static constexpr bool HAO_DIRECT_FINITE_P_SCALE = false;
+
 };
 
 using hao_direct_config = config_fp4pv_hao_direct;
